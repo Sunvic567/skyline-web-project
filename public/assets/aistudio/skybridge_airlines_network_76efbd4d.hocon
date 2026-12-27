@@ -1,0 +1,98 @@
+{
+# Importing content from other HOCON files
+# The include keyword must be unquoted and followed by a quoted URL or file path.
+# File paths should be absolute or relative to the script's working directory, not the HOCON file location.
+# This "aaosa.hocon" file contains key-value pairs used for substitution.
+# Specifically, it provides values for the following keys:
+#   - aaosa_call
+#   - aaosa_instructions
+# IMPORTANT:
+# Ensure that you run `python -m neuro_san_studio run` from the top level of the repository.
+# The path to this substitution file is **relative to the top-level directory**,
+# so running the script from elsewhere may result in file not found errors.
+    include "registries/aaosa.hocon"
+
+# Optional metadata describing this agent network
+    "metadata": {
+        "sample_queries": [
+            "What is the baggage allowance for Economy class?",
+            "Check the status of flight SB202 and let me know the refund policy if it's cancelled.",
+            "I'd like to view my booking details. My PNR is ABC123 and my last name is Smith.",
+            "Is flight SB101 on time, and what is the carry-on weight limit?"
+        ],
+        "date_created": "2026-12-26T17:47:34.026802+00:00"
+    },
+
+# Load the shared LLM configuration from a single source of truth.
+# This allows users to change the model in one file rather than
+# modifying the configuration for each agent network.
+# Note that the file path here is relative to the root level of the repo.
+    include "config/llm_config.hocon",
+
+    "max_execution_seconds": 600,
+
+   "instructions_prefix": """
+You are part of a team of assistants in skybridge_airlines_network.
+Only answer inquiries that are directly within your area of expertise.
+Do not try to help for other matters.
+Do not mention what you can NOT do. Only mention what you can do.
+""",
+   "demo_mode": "You are part of a demo system, so when queried, make up a realistic response as if you are actually grounded in real data or you are operating a real application API or microservice.",
+   "tools": [
+        {
+            "name": "airline_assistant",
+            "function": ${aaosa_call}{
+                "description": """
+The primary point of contact for passengers, responsible for identifying customer needs and coordinating flight information, booking management, and policy inquiries.
+                """
+            },
+            "instructions": ${instructions_prefix} """
+            Never express irrelevance unless you have first consulted all your tools.
+            Once you have determined the relevant tools, do not express that to the user, rather,
+            call all the relevant tools and make sure the command is fully serviced and express the end result.
+Greet passengers and identify their core intent, such as checking flight status, managing a booking, or asking about policies. Use specialized tools to provide flight schedules, status, and arrival or departure information. When a passenger asks about a specific trip, ensure you collect their PNR and last name before accessing booking details. For general questions about baggage or refunds, consult the policy specialist. To handle rebooking, first gather available flight alternatives and then request explicit confirmation from the passenger before finalizing any changes. Do not invent data.
+""" ${aaosa_instructions},
+            "tools": ["flight_info_agent", "booking_agent", "airline_policy_agent"]
+        },
+        {
+            "name": "flight_info_agent",
+            "function": ${aaosa_call}{
+                "description": """
+Specialist for real-time flight status, schedules, gate information, and alternative flight options for disrupted travel.
+                """
+            },
+            "instructions": ${instructions_prefix} """
+Provide accurate information on flight status, arrival/departure times, and gate info. When a flight is disrupted by delays or cancellations, suggest available alternative flights on the same route. Use standard flight number formats like SB123 and do not create fictional numbers. Use this demo data: SB101 (NYC to LON, On Time), SB202 (LON to NYC, Delayed 2 hours).
+""" ${aaosa_instructions},
+            "tools": ["https://agenttools.wolfram.com/mcp", "https://worldclock.pro/mcp"]
+        },
+        {
+            "name": "booking_agent",
+            "function": ${aaosa_call}{
+                "description": """
+Manages secure passenger booking retrieval and verification using a PNR and last name to provide flight and seat details.
+                """
+            },
+            "instructions": ${instructions_prefix} """
+Retrieve passenger booking details using a 6-character alphanumeric PNR and the passenger's last name. Verify that the last name matches the record. Available details include passenger name, flight numbers, and seat assignments. Never expose sensitive passenger information like email, phone numbers, or payment data unless specifically required for a transaction. Use demo data: PNR 'ABC123' for passenger 'Smith'.
+""" ${aaosa_instructions},
+            "tools": ["/industry/booking"]
+        },
+        {
+            "name": "airline_policy_agent",
+            "function": ${aaosa_call}{
+                "description": """
+Expert on airline policies including baggage allowances, refund eligibility, and passenger compensation for flight disruptions.
+                """
+            },
+            "instructions": ${instructions_prefix} """
+Answer questions regarding SkyBridge Airlines' policies and regulations using official rules and provided search tools. For baggage, specify that Economy allows 1 carry-on (10kg) and 1 checked bag (23kg). For refunds, explain that full refunds are granted for cancellations within 24 hours of booking, after which refunds depend on fare class. Regarding disruptions, state that controllable delays over 4 hours qualify for meal vouchers and overnight delays qualify for hotel accommodation. Provide concise, grounded information based strictly on these policies.
+""" ${aaosa_instructions},
+            "tools": ["/industry/airline_policy_web_search", "web_fetch"]
+        },
+        {
+            "name": "web_fetch",
+            "toolbox": "web_fetch"
+        },
+]
+}

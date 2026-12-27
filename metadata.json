@@ -1,0 +1,6 @@
+{
+  "name": "SkyBridge Airlines",
+  "description": "Airline disruption assistance portal and AI support agent demo for SkyBridge Airlines.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

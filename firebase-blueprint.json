@@ -1,0 +1,174 @@
+{
+  "entities": {
+    "Flight": {
+      "title": "Flight",
+      "description": "Flight schedules, routes, operational statuses, gates, and seat counts.",
+      "type": "object",
+      "properties": {
+        "flightNumber": { "type": "string", "minLength": 4, "maxLength": 10, "pattern": "^[A-Z]{2}[0-9]{2,4}$" },
+        "origin": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "originCode": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
+        "destination": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "destinationCode": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
+        "date": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "departure": { "type": "string", "minLength": 5, "maxLength": 5 },
+        "arrival": { "type": "string", "minLength": 5, "maxLength": 5 },
+        "estimatedDeparture": { "type": "string", "maxLength": 5 },
+        "estimatedArrival": { "type": "string", "maxLength": 5 },
+        "delayMinutes": { "type": "number" },
+        "duration": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "status": { "type": "string", "enum": ["On Time", "Boarding", "Delayed", "Cancelled"] },
+        "statusReason": { "type": "string", "maxLength": 300 },
+        "aircraft": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "terminal": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "gate": { "type": "string", "maxLength": 12 },
+        "alternativeFlight": { "type": "string", "maxLength": 10 },
+        "alternativeFlightNumbers": { "type": "array" },
+        "seatsAvailable": { "type": "integer" },
+        "cabinClasses": { "type": "array" },
+        "distanceKm": { "type": "number" }
+      },
+      "required": [
+        "flightNumber", "origin", "originCode", "destination", "destinationCode",
+        "date", "departure", "arrival", "duration", "status", "aircraft",
+        "terminal", "seatsAvailable", "cabinClasses", "distanceKm"
+      ]
+    },
+    "Passenger": {
+      "title": "Passenger",
+      "description": "Fictional passenger profile linked from bookings via passengerId.",
+      "type": "object",
+      "properties": {
+        "passengerId": { "type": "string", "minLength": 4, "maxLength": 24, "pattern": "^[A-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "lastNameNormalized": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "email": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "loyaltyTier": { "type": "string", "maxLength": 40 },
+        "preferredLanguage": { "type": "string", "maxLength": 12 },
+        "homeAirport": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" }
+      },
+      "required": [
+        "passengerId", "fullName", "lastNameNormalized", "email", "phone",
+        "loyaltyTier", "preferredLanguage", "homeAirport"
+      ]
+    },
+    "Booking": {
+      "title": "Booking",
+      "description": "Passenger reservations and booking references linked to passengers via passengerId.",
+      "type": "object",
+      "properties": {
+        "reference": { "type": "string", "minLength": 5, "maxLength": 12, "pattern": "^[A-Z0-9\\-]+$" },
+        "passengerId": { "type": "string", "maxLength": 24, "pattern": "^[A-Z0-9_\\-]+$" },
+        "passengerName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "lastNameNormalized": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "flightNumber": { "type": "string", "minLength": 4, "maxLength": 10, "pattern": "^[A-Z]{2}[0-9]{2,4}$" },
+        "originalFlightNumber": { "type": "string", "maxLength": 10 },
+        "travelDate": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "status": { "type": "string", "enum": ["Confirmed", "Disruption Affected", "Rebooked", "Refund Requested"] },
+        "cabin": { "type": "string", "enum": ["Economy Standard", "Economy Flex", "Business"] },
+        "seat": { "type": "string", "minLength": 2, "maxLength": 6 },
+        "baggage": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "email": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "ticketPriceEur": { "type": "number" },
+        "loyaltyTier": { "type": "string", "maxLength": 40 },
+        "history": { "type": "array" }
+      },
+      "required": [
+        "reference", "passengerName", "lastNameNormalized", "flightNumber",
+        "travelDate", "status", "cabin", "seat", "baggage", "ticketPriceEur", "history"
+      ]
+    },
+    "AlternativeFlight": {
+      "title": "AlternativeFlight",
+      "description": "Replacement flight option mapping original disrupted flights to candidate flights.",
+      "type": "object",
+      "properties": {
+        "altId": { "type": "string", "minLength": 5, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
+        "originalFlightNumber": { "type": "string", "minLength": 4, "maxLength": 10, "pattern": "^[A-Z]{2}[0-9]{2,4}$" },
+        "replacementFlightNumber": { "type": "string", "minLength": 4, "maxLength": 10, "pattern": "^[A-Z]{2}[0-9]{2,4}$" },
+        "priority": { "type": "integer" },
+        "isSameAirport": { "type": "boolean" },
+        "fareWaiverNote": { "type": "string", "maxLength": 160 },
+        "reason": { "type": "string", "maxLength": 240 }
+      },
+      "required": [
+        "altId", "originalFlightNumber", "replacementFlightNumber",
+        "priority", "isSameAirport", "fareWaiverNote", "reason"
+      ]
+    },
+    "AirlinePolicy": {
+      "title": "AirlinePolicy",
+      "description": "Official SkyBridge travel policy records read live by airline_policy_agent.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["cancellation", "delays", "rebooking", "refunds", "baggage"] },
+        "title": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "summary": { "type": "string", "minLength": 2, "maxLength": 320 },
+        "lastUpdated": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "highlights": { "type": "array" },
+        "fullText": { "type": "array" },
+        "eligibilityTable": { "type": "object" }
+      },
+      "required": ["id", "title", "summary", "lastUpdated", "highlights", "fullText"]
+    },
+    "AgentTestRun": {
+      "title": "AgentTestRun",
+      "description": "Saved diagnostic run summaries verifying all four agents and Firestore collections.",
+      "type": "object",
+      "properties": {
+        "runId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "totalChecks": { "type": "integer" },
+        "passedChecks": { "type": "integer" },
+        "failedChecks": { "type": "integer" },
+        "durationMs": { "type": "number" },
+        "summary": { "type": "string", "maxLength": 400 },
+        "checks": { "type": "array" }
+      },
+      "required": ["runId", "createdAt", "totalChecks", "passedChecks", "failedChecks", "durationMs", "summary", "checks"]
+    },
+    "DemoMeta": {
+      "title": "DemoMeta",
+      "description": "Sentinel document recording seed initialization version.",
+      "type": "object",
+      "properties": {
+        "initialized": { "type": "boolean" },
+        "seedVersion": { "type": "string", "maxLength": 24 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["initialized", "seedVersion", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/flights/{flightId}": {
+      "schema": { "$ref": "#/entities/Flight" },
+      "description": "Flight schedules, routes and statuses."
+    },
+    "/bookings/{bookingId}": {
+      "schema": { "$ref": "#/entities/Booking" },
+      "description": "Passenger reservations and booking references."
+    },
+    "/passengers/{passengerId}": {
+      "schema": { "$ref": "#/entities/Passenger" },
+      "description": "Fictional passenger records."
+    },
+    "/alternative_flights/{altId}": {
+      "schema": { "$ref": "#/entities/AlternativeFlight" },
+      "description": "Replacement flight options."
+    },
+    "/airline_policies/{policyId}": {
+      "schema": { "$ref": "#/entities/AirlinePolicy" },
+      "description": "Policies used by the agent."
+    },
+    "/agentTestRuns/{runId}": {
+      "schema": { "$ref": "#/entities/AgentTestRun" },
+      "description": "Recent live multi-agent verification test run summaries."
+    },
+    "/demoMeta/{metaId}": {
+      "schema": { "$ref": "#/entities/DemoMeta" },
+      "description": "Demo seed sentinel."
+    }
+  }
+}
