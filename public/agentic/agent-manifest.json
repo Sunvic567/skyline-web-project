@@ -1,0 +1,83 @@
+{
+  "brand": "SkyBridge Airlines Assistant",
+  "networks": [
+    {
+      "name": "skybridge_airlines_network",
+      "front_man": "airline_assistant",
+      "hocon": "./skybridge_airlines_network.network.json",
+      "description": "Check live SkyBridge Airlines flights, replacement options, baggage and refund policies, or verify a booking to rebook or request a refund.",
+      "tags": [
+        "agentified-website",
+        "airlines",
+        "skybridge"
+      ],
+      "sample_queries": [
+        "What is the baggage allowance for Economy class?",
+        "Check the status of flight SB202 and let me know the refund policy if it's cancelled.",
+        "Find replacement flights for cancelled flight SB204.",
+        "Can you charge my credit card directly to buy a new business-class ticket?"
+      ]
+    }
+  ],
+  "llm_router": {
+    "base_url": "https://api.otari.ai/api/v1",
+    "mock": false,
+    "byok_router": "https://api.otari.ai/api/v1"
+  },
+  "allowed_peers": [],
+  "peer_policy": {
+    "mode": "closed",
+    "deny_origins": [],
+    "note": "Local agents and page-local actions only."
+  },
+  "agent_mcp": {
+    "protocol": "nsdeploy-agent-mcp/v1",
+    "network": "skybridge_airlines_network",
+    "front_man": "airline_assistant",
+    "available": false,
+    "reason": "This is a static bundle; a public MCP facade requires an application host."
+  },
+  "theme": {
+    "primary": "#0F52BA"
+  },
+  "linking": {
+    "protocol": "nsdeploy-link/v1",
+    "exports": [
+      {
+        "network": "skybridge_airlines_network",
+        "front_man": "airline_assistant",
+        "aliases": [
+          "skybridge_airlines_network",
+          "airline_assistant"
+        ],
+        "url": "skybridge_airlines_network"
+      }
+    ],
+    "imports": [],
+    "link_updates": {
+      "mode": "browser-local"
+    }
+  },
+  "deployment": {
+    "mode": "static",
+    "self_contained_runtime": true,
+    "browser_mock": false,
+    "direct_byok": true,
+    "direct_mcp_requires_cors": true,
+    "public_mcp_facade": false
+  },
+  "actions": {
+    "version": 1,
+    "module": "./site-actions.js",
+    "bridge": "./bridge/action-bridge.html",
+    "agentTools": [
+      "get_flights",
+      "get_alternative_flights",
+      "get_policies",
+      "get_company_info",
+      "verify_booking",
+      "rebook_booking",
+      "request_refund"
+    ]
+  }
+}

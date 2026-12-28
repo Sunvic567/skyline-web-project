@@ -1,0 +1,44 @@
+<!doctype html>
+<!-- Companion Agentic Web (nsdeploy) assistant page for SkyBridge Airlines. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>SkyBridge Airlines Assistant</title>
+    <link rel="stylesheet" href="assistant.css">
+    <script type="module" src="skybridge-page.js"></script>
+    <script type="module" src="site.js"></script>
+    <style>
+      body { margin: 0 auto; max-width: 1100px; padding: 24px 16px; font: 16px/1.5 system-ui, sans-serif; color: #1f2328; background: #ffffff; }
+      header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 12px; border-bottom: 1px solid #d0d7de; padding-bottom: 16px; }
+      header h1 { margin: 0; font-size: 1.5rem; color: #0F52BA; }
+      header a { color: #0F52BA; font-weight: 500; text-decoration: none; }
+      header a:hover { text-decoration: underline; }
+      header p { margin: 4px 0 0; width: 100%; color: #59636e; font-size: 0.95rem; }
+      .assistant-note { color: #59636e; font-size: 0.9rem; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>SkyBridge Airlines Assistant</h1>
+      <a href="/">← Back to SkyBridge Airlines portal</a>
+      <p>Connected directly to live SkyBridge Airlines backend APIs for flights, replacement options, policies, and verified booking actions.</p>
+    </header>
+    <main>
+      <section id="assistant" class="assistant" aria-labelledby="assistant-heading">
+        <h2 id="assistant-heading">Ask SkyBridge Airlines</h2>
+        <p>Check live flight status, find replacement flights, review baggage or refund rules, or verify your booking to rebook or request a refund.</p>
+        <p class="assistant-note">Your messages and tool results go directly from your browser to the AI model provider you choose in the settings below. You confirm every rebooking or refund before it runs.</p>
+        <p id="assistant-status" role="status">Connecting the assistant… If this message stays, the assistant could not load. You can still use the main portal directly.</p>
+        <div id="agent-app">
+          <div data-ns-slot="header"></div>
+          <div class="assistant-panels">
+            <div data-ns-slot="chat"></div>
+            <div data-ns-slot="agents"></div>
+          </div>
+          <div data-ns-slot="settings"></div>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

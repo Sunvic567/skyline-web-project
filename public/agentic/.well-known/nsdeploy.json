@@ -1,0 +1,18 @@
+{
+  "protocol": "nsdeploy-link/v1",
+  "exports": [
+    {
+      "network": "skybridge_airlines_network",
+      "front_man": "airline_assistant",
+      "aliases": [
+        "skybridge_airlines_network",
+        "airline_assistant"
+      ],
+      "url": "skybridge_airlines_network"
+    }
+  ],
+  "imports": [],
+  "link_updates": {
+    "mode": "browser-local"
+  }
+}
