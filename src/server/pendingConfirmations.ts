@@ -1,115 +1,162 @@
 import crypto from 'crypto';
 import type { PendingTransactionConfirmation } from '../types.ts';
+import { getAdminDb } from './adminDb.ts';
 import { normalizePnr } from './authToken.ts';
 
+const PENDING_CONFIRMATIONS_COL = 'pendingConfirmations';
 const CONFIRMATION_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const MAX_PENDING_ENTRIES = 500;
+const CONFIRMATION_ID_RE = /^cfm_[A-Za-z0-9_-]{16,64}$/;
 
-interface StoredConfirmation {
-  record: PendingTransactionConfirmation;
+interface StoredConfirmationDoc extends PendingTransactionConfirmation {
   expiresAtMs: number;
   consumed: boolean;
+  createdAt: string;
+  consumedAt?: string;
+  cancelledAt?: string;
 }
 
-const pendingStore = new Map<string, StoredConfirmation>();
-
-function pruneExpired(): void {
-  const now = Date.now();
-  for (const [id, entry] of pendingStore.entries()) {
-    if (entry.consumed || now > entry.expiresAtMs) {
-      pendingStore.delete(id);
-    }
+function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(obj)) {
+    if (val !== undefined) out[key] = val;
   }
-  if (pendingStore.size > MAX_PENDING_ENTRIES) {
-    const oldestKey = pendingStore.keys().next().value;
-    if (oldestKey) pendingStore.delete(oldestKey);
-  }
+  return out as T;
 }
 
-export function createPendingConfirmation(
+function toPublicRecord(doc: StoredConfirmationDoc): PendingTransactionConfirmation {
+  return {
+    confirmationId: doc.confirmationId,
+    type: doc.type,
+    bookingReference: doc.bookingReference,
+    passengerName: doc.passengerName,
+    previousFlightNumber: doc.previousFlightNumber,
+    ...(doc.newFlightNumber !== undefined ? { newFlightNumber: doc.newFlightNumber } : {}),
+    ...(doc.route !== undefined ? { route: doc.route } : {}),
+    ...(doc.schedule !== undefined ? { schedule: doc.schedule } : {}),
+    ...(doc.seatsAvailable !== undefined ? { seatsAvailable: doc.seatsAvailable } : {}),
+    ...(doc.amountEur !== undefined ? { amountEur: doc.amountEur } : {}),
+    fareDifferenceEur: doc.fareDifferenceEur,
+    ...(doc.reason !== undefined ? { reason: doc.reason } : {}),
+    expiresAt: doc.expiresAt,
+    status: doc.status,
+  };
+}
+
+export async function createPendingConfirmation(
   input: Omit<PendingTransactionConfirmation, 'confirmationId' | 'expiresAt' | 'status'>
-): PendingTransactionConfirmation {
-  pruneExpired();
+): Promise<PendingTransactionConfirmation> {
+  const db = getAdminDb();
   const confirmationId = `cfm_${crypto.randomBytes(18).toString('base64url')}`;
-  const expiresAtMs = Date.now() + CONFIRMATION_TTL_MS;
-  const record: PendingTransactionConfirmation = {
+  const now = Date.now();
+  const expiresAtMs = now + CONFIRMATION_TTL_MS;
+
+  const doc: StoredConfirmationDoc = stripUndefined({
     ...input,
     bookingReference: normalizePnr(input.bookingReference),
     confirmationId,
     expiresAt: new Date(expiresAtMs).toISOString(),
-    status: 'pending',
-  };
-  pendingStore.set(confirmationId, {
-    record,
     expiresAtMs,
+    status: 'pending' as const,
     consumed: false,
+    createdAt: new Date(now).toISOString(),
   });
-  return record;
+
+  await db.collection(PENDING_CONFIRMATIONS_COL).doc(confirmationId).set(doc);
+  return toPublicRecord(doc);
 }
 
-export function consumePendingConfirmation(
+export async function consumePendingConfirmation(
   confirmationId: string,
   verifiedReference: string
-):
+): Promise<
   | { ok: true; confirmation: PendingTransactionConfirmation }
-  | { ok: false; statusCode: number; error: string } {
-  pruneExpired();
-  if (!confirmationId || typeof confirmationId !== 'string') {
-    return { ok: false, statusCode: 400, error: 'Missing confirmationId.' };
-  }
-  const entry = pendingStore.get(confirmationId.trim());
-  if (!entry) {
-    return {
-      ok: false,
-      statusCode: 404,
-      error: 'Confirmation request not found or expired. Please ask the assistant again.',
-    };
-  }
-  if (entry.consumed) {
-    return {
-      ok: false,
-      statusCode: 409,
-      error: 'This confirmation request has already been used.',
-    };
-  }
-  if (Date.now() > entry.expiresAtMs) {
-    pendingStore.delete(confirmationId.trim());
-    return {
-      ok: false,
-      statusCode: 410,
-      error: 'This confirmation request expired. Please ask the assistant again.',
-    };
-  }
-  if (normalizePnr(entry.record.bookingReference) !== normalizePnr(verifiedReference)) {
-    return {
-      ok: false,
-      statusCode: 403,
-      error: 'Verified booking token does not match this confirmation request.',
-    };
+  | { ok: false; statusCode: number; error: string }
+> {
+  const id = typeof confirmationId === 'string' ? confirmationId.trim() : '';
+  if (!CONFIRMATION_ID_RE.test(id)) {
+    return { ok: false, statusCode: 400, error: 'Invalid confirmationId.' };
   }
 
-  // Mark consumed before executing the Firestore transaction to prevent replay or double submit.
-  entry.consumed = true;
-  pendingStore.delete(confirmationId.trim());
-  return { ok: true, confirmation: entry.record };
+  const db = getAdminDb();
+  const docRef = db.collection(PENDING_CONFIRMATIONS_COL).doc(id);
+
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(docRef);
+    if (!snap.exists) {
+      return {
+        ok: false as const,
+        statusCode: 404,
+        error: 'Confirmation request not found or expired. Please ask the assistant again.',
+      };
+    }
+
+    const doc = snap.data() as StoredConfirmationDoc;
+    if (normalizePnr(doc.bookingReference) !== normalizePnr(verifiedReference)) {
+      return {
+        ok: false as const,
+        statusCode: 403,
+        error: 'Verified booking token does not match this confirmation request.',
+      };
+    }
+    if (doc.consumed || doc.status !== 'pending') {
+      return {
+        ok: false as const,
+        statusCode: 409,
+        error: 'This confirmation request has already been used or cancelled.',
+      };
+    }
+    if (Date.now() > Number(doc.expiresAtMs)) {
+      tx.update(docRef, { consumed: true, status: 'expired' });
+      return {
+        ok: false as const,
+        statusCode: 410,
+        error: 'This confirmation request expired. Please ask the assistant again.',
+      };
+    }
+
+    // Mark consumed atomically inside Firestore before executing the booking transaction.
+    tx.update(docRef, {
+      consumed: true,
+      status: 'confirmed',
+      consumedAt: new Date().toISOString(),
+    });
+
+    return { ok: true as const, confirmation: toPublicRecord(doc) };
+  });
 }
 
-export function cancelPendingConfirmation(
+export async function cancelPendingConfirmation(
   confirmationId: string,
   verifiedReference: string
-): { ok: true } | { ok: false; statusCode: number; error: string } {
-  const entry = pendingStore.get((confirmationId || '').trim());
-  if (!entry) {
+): Promise<{ ok: true } | { ok: false; statusCode: number; error: string }> {
+  const id = typeof confirmationId === 'string' ? confirmationId.trim() : '';
+  if (!CONFIRMATION_ID_RE.test(id)) {
     return { ok: true };
   }
-  if (normalizePnr(entry.record.bookingReference) !== normalizePnr(verifiedReference)) {
-    return {
-      ok: false,
-      statusCode: 403,
-      error: 'Verified booking token does not match this confirmation request.',
-    };
-  }
-  entry.consumed = true;
-  pendingStore.delete(confirmationId.trim());
-  return { ok: true };
+
+  const db = getAdminDb();
+  const docRef = db.collection(PENDING_CONFIRMATIONS_COL).doc(id);
+
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(docRef);
+    if (!snap.exists) {
+      return { ok: true as const };
+    }
+    const doc = snap.data() as StoredConfirmationDoc;
+    if (normalizePnr(doc.bookingReference) !== normalizePnr(verifiedReference)) {
+      return {
+        ok: false as const,
+        statusCode: 403,
+        error: 'Verified booking token does not match this confirmation request.',
+      };
+    }
+    if (!doc.consumed && doc.status === 'pending') {
+      tx.update(docRef, {
+        consumed: true,
+        status: 'declined',
+        cancelledAt: new Date().toISOString(),
+      });
+    }
+    return { ok: true as const };
+  });
 }

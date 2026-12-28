@@ -51,5 +51,9 @@ service cloud.firestore {
     match /demoMeta/{metaId} {
       allow read, write: if false;
     }
+
+    match /pendingConfirmations/{confirmationId} {
+      allow read, write: if false;
+    }
   }
 }

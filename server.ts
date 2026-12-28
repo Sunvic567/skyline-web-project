@@ -496,7 +496,7 @@ async function executeAuthoritativeTool(
         };
       }
 
-      const pending = createPendingConfirmation({
+      const pending = await createPendingConfirmation({
         type: 'rebook',
         bookingReference: check.bookingReference,
         passengerName: check.passengerName,
@@ -558,7 +558,7 @@ async function executeAuthoritativeTool(
         };
       }
 
-      const pending = createPendingConfirmation({
+      const pending = await createPendingConfirmation({
         type: 'refund',
         bookingReference: check.bookingReference,
         passengerName: check.passengerName,
@@ -867,6 +867,7 @@ const ALLOWED_TEST_IDS = new Set([
   'policy_grounding',
 ]);
 
+const chatRateLimit = createRateLimiter({ windowMs: 60_000, maxPerIp: 15, maxGlobal: 60 });
 const testRunRateLimit = createRateLimiter({ windowMs: 60_000, maxPerIp: 12, maxGlobal: 30 });
 const testSaveRateLimit = createRateLimiter({ windowMs: 60_000, maxPerIp: 6, maxGlobal: 20 });
 
@@ -1251,7 +1252,7 @@ app.post('/api/bookings/confirm-action', async (req, res) => {
     }
 
     const confirmationId = typeof req.body?.confirmationId === 'string' ? req.body.confirmationId : '';
-    const consumed = consumePendingConfirmation(confirmationId, check.reference);
+    const consumed = await consumePendingConfirmation(confirmationId, check.reference);
     if (!consumed.ok) {
       res.status(consumed.statusCode).json({ error: consumed.error });
       return;
@@ -1311,20 +1312,24 @@ app.post('/api/bookings/confirm-action', async (req, res) => {
   }
 });
 
-app.post('/api/bookings/cancel-action', (req, res) => {
-  const token = extractBearerToken(req.headers.authorization);
-  const check = verifyBookingToken(token);
-  if (!check.ok) {
-    res.status(401).json({ error: check.error });
-    return;
+app.post('/api/bookings/cancel-action', async (req, res) => {
+  try {
+    const token = extractBearerToken(req.headers.authorization);
+    const check = verifyBookingToken(token);
+    if (!check.ok) {
+      res.status(401).json({ error: check.error });
+      return;
+    }
+    const confirmationId = typeof req.body?.confirmationId === 'string' ? req.body.confirmationId : '';
+    const result = await cancelPendingConfirmation(confirmationId, check.reference);
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (error) {
+    sendRouteError(res, error);
   }
-  const confirmationId = typeof req.body?.confirmationId === 'string' ? req.body.confirmationId : '';
-  const result = cancelPendingConfirmation(confirmationId, check.reference);
-  if (!result.ok) {
-    res.status(result.statusCode).json({ error: result.error });
-    return;
-  }
-  res.json({ ok: true });
 });
 
 app.post('/api/demo/reset', async (req, res) => {
@@ -1355,14 +1360,18 @@ app.post('/api/demo/reset', async (req, res) => {
   }
 });
 
-// Zero-trust chat route: ignores all browser-supplied snapshots
-app.post('/api/support/chat', async (req, res) => {
+// Zero-trust, rate-limited chat route: ignores all browser-supplied snapshots
+app.post('/api/support/chat', chatRateLimit, async (req, res) => {
   try {
     const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
     const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : 'default';
 
     if (!message) {
       res.status(400).json({ error: 'Message cannot be empty.' });
+      return;
+    }
+    if (message.length > 1500) {
+      res.status(400).json({ error: 'Message is too long. Please keep requests under 1,500 characters.' });
       return;
     }
 
