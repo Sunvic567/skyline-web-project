@@ -19,6 +19,7 @@ import type {
 } from '../types.ts';
 import { BookingStatusText, FlightStatusText } from '../components/StatusText.tsx';
 import { TransactionReceiptCard } from '../components/TransactionReceiptCard.tsx';
+import { PendingConfirmationCard } from '../components/PendingConfirmationCard.tsx';
 
 interface SupportAgentPageProps {
   agentNetwork: AgentNetworkSpec | null;
@@ -33,6 +34,9 @@ interface SupportAgentPageProps {
   testRuns: AgentTestRun[];
   onRunAgentTest: (testId: string) => Promise<AgentTestCheckResult>;
   onSaveTestRun: (run: AgentTestRun) => Promise<void>;
+  onConfirmAction: (confirmationId: string) => Promise<void>;
+  onCancelAction: (confirmationId: string) => Promise<void>;
+  confirmingActionId: string | null;
 }
 
 const DEFAULT_PROMPTS = [
@@ -249,6 +253,9 @@ export function SupportAgentPage({
   testRuns,
   onRunAgentTest,
   onSaveTestRun,
+  onConfirmAction,
+  onCancelAction,
+  confirmingActionId,
 }: SupportAgentPageProps) {
   const [activeTab, setActiveTab] = useState<'chat' | 'verify'>('chat');
   const [input, setInput] = useState('');
@@ -579,6 +586,25 @@ export function SupportAgentPage({
                       ) : (
                         <>
                           <FormattedMessage content={msg.content} />
+                          {msg.pendingConfirmations && msg.pendingConfirmations.length > 0 && (
+                            <div className="mt-3 space-y-2.5">
+                              {msg.pendingConfirmations.map((confirmation) => (
+                                <PendingConfirmationCard
+                                  key={confirmation.confirmationId}
+                                  confirmation={confirmation}
+                                  verifiedForRef={Boolean(
+                                    verifiedSession?.token &&
+                                      verifiedSession.booking.reference.toUpperCase() ===
+                                        confirmation.bookingReference.toUpperCase()
+                                  )}
+                                  busy={confirmingActionId === confirmation.confirmationId}
+                                  onConfirm={(id) => void onConfirmAction(id)}
+                                  onDecline={(id) => void onCancelAction(id)}
+                                  onVerifyBooking={(ref) => onOpenBooking(ref)}
+                                />
+                              ))}
+                            </div>
+                          )}
                           {msg.receipts && msg.receipts.length > 0 && (
                             <div className="mt-3 space-y-2.5">
                               {msg.receipts.map((receipt) => (

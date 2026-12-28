@@ -60,7 +60,7 @@ export default function App() {
   const [testRuns, setTestRuns] = useState<AgentTestRun[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
-  const [resettingDemo, setResettingDemo] = useState(false);
+  const [confirmingActionId, setConfirmingActionId] = useState<string | null>(null);
 
   // Server-verified booking session stored strictly in React memory (never localStorage)
   const [verifiedSession, setVerifiedSession] = useState<VerifiedBookingSession | null>(null);
@@ -367,6 +367,9 @@ export default function App() {
           actions: Array.isArray(data.actions) ? data.actions : [],
           agentsUsed: Array.isArray(data.agentsUsed) ? data.agentsUsed : ['airline_assistant'],
           receipts: Array.isArray(data.receipts) ? data.receipts : [],
+          pendingConfirmations: Array.isArray(data.pendingConfirmations)
+            ? data.pendingConfirmations
+            : [],
         };
         setMessages((prev) => [...prev, botMsg]);
       } catch (err) {
@@ -402,23 +405,111 @@ export default function App() {
     setMessages([createInitialGreeting()]);
   };
 
-  const handleResetDemo = async () => {
-    setResettingDemo(true);
+  const handleConfirmPendingAction = async (confirmationId: string) => {
+    if (!verifiedSession?.token) return;
+    setConfirmingActionId(confirmationId);
     try {
-      const res = await fetch('/api/demo/reset', { method: 'POST' });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.flights)) setFlights(data.flights);
-        if (Array.isArray(data.alternativeFlights)) {
-          setAlternativeFlights(data.alternativeFlights);
-        }
-        if (Array.isArray(data.policies)) setPolicies(data.policies);
-        setVerifiedSession(null);
-        setMessages([createInitialGreeting()]);
+      const res = await fetch('/api/bookings/confirm-action', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${verifiedSession.token}`,
+        },
+        body: JSON.stringify({ confirmationId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.error ?? 'Could not confirm the transaction.';
+        setMessages((prev) => [
+          ...prev.map((m) =>
+            m.pendingConfirmations
+              ? {
+                  ...m,
+                  pendingConfirmations: m.pendingConfirmations.map((c) =>
+                    c.confirmationId === confirmationId && (res.status === 404 || res.status === 410)
+                      ? { ...c, status: 'expired' as const }
+                      : c
+                  ),
+                }
+              : m
+          ),
+          {
+            id: `e-${Date.now()}`,
+            role: 'assistant',
+            content: msg,
+            timestamp: formatClock(),
+            error: true,
+          },
+        ]);
+        return;
       }
+
+      if (Array.isArray(data.flights)) setFlights(data.flights);
+      if (data.booking) {
+        setVerifiedSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                booking: data.booking,
+                flight: data.flight ?? prev.flight,
+                transactions: Array.isArray(data.transactions)
+                  ? data.transactions
+                  : prev.transactions,
+              }
+            : null
+        );
+      }
+
+      setMessages((prev) => [
+        ...prev.map((m) =>
+          m.pendingConfirmations
+            ? {
+                ...m,
+                pendingConfirmations: m.pendingConfirmations.map((c) =>
+                  c.confirmationId === confirmationId ? { ...c, status: 'confirmed' as const } : c
+                ),
+              }
+            : m
+        ),
+        {
+          id: `c-${Date.now()}`,
+          role: 'assistant',
+          content: data.receipt
+            ? `Confirmed and committed. Transaction receipt: **${data.receipt.transactionId}**.`
+            : 'Transaction confirmed and committed.',
+          timestamp: formatClock(),
+          agentsUsed: ['booking_agent'],
+          receipts: data.receipt ? [data.receipt] : [],
+        },
+      ]);
     } finally {
-      setResettingDemo(false);
+      setConfirmingActionId(null);
     }
+  };
+
+  const handleCancelPendingAction = async (confirmationId: string) => {
+    if (verifiedSession?.token) {
+      await fetch('/api/bookings/cancel-action', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${verifiedSession.token}`,
+        },
+        body: JSON.stringify({ confirmationId }),
+      }).catch(() => {});
+    }
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.pendingConfirmations
+          ? {
+              ...m,
+              pendingConfirmations: m.pendingConfirmations.map((c) =>
+                c.confirmationId === confirmationId ? { ...c, status: 'declined' as const } : c
+              ),
+            }
+          : m
+      )
+    );
   };
 
   const handleRunAgentTest = async (testId: string): Promise<AgentTestCheckResult> => {
@@ -557,16 +648,14 @@ export default function App() {
             testRuns={testRuns}
             onRunAgentTest={handleRunAgentTest}
             onSaveTestRun={handleSaveTestRun}
+            onConfirmAction={handleConfirmPendingAction}
+            onCancelAction={handleCancelPendingAction}
+            confirmingActionId={confirmingActionId}
           />
         )}
       </main>
 
-      <SiteFooter
-        company={company}
-        onNavigate={navigate}
-        onResetDemo={handleResetDemo}
-        resetting={resettingDemo}
-      />
+      <SiteFooter company={company} onNavigate={navigate} />
     </div>
   );
 }

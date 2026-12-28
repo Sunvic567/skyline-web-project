@@ -4,16 +4,9 @@ import { BrandMark } from './BrandMark.tsx';
 interface SiteFooterProps {
   company: CompanyInfo | null;
   onNavigate: (route: PageRoute) => void;
-  onResetDemo: () => void;
-  resetting: boolean;
 }
 
-export function SiteFooter({
-  company,
-  onNavigate,
-  onResetDemo,
-  resetting,
-}: SiteFooterProps) {
+export function SiteFooter({ company, onNavigate }: SiteFooterProps) {
   return (
     <footer className="bg-[#0B1F3A] text-white mt-20">
       <div className="max-w-[1200px] mx-auto px-5 md:px-8 py-14">
@@ -82,14 +75,12 @@ export function SiteFooter({
           <p>
             © 2026 SkyBridge Airlines · Fictional demonstration data for disruption assistance showcase
           </p>
-          <button
-            type="button"
-            onClick={onResetDemo}
-            disabled={resetting}
-            className="text-slate-300 hover:text-white underline underline-offset-4 transition-colors self-start sm:self-auto cursor-pointer disabled:opacity-50"
+          <a
+            href="/agentic/index.html"
+            className="text-slate-300 hover:text-white underline underline-offset-4 transition-colors self-start sm:self-auto"
           >
-            {resetting ? 'Resetting demo data…' : 'Reset demo bookings & seats'}
-          </button>
+            Agentic Web companion
+          </a>
         </div>
       </div>
     </footer>

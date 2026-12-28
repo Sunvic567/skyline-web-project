@@ -971,3 +971,207 @@ export async function checkAdminFirestoreHealth(): Promise<{
     };
   }
 }
+
+export async function validateRebookCandidate(input: {
+  reference: string;
+  lastName?: string;
+  verifiedRef?: string;
+  newFlightNumber: string;
+}): Promise<
+  | {
+      ok: true;
+      bookingReference: string;
+      passengerName: string;
+      previousFlightNumber: string;
+      newFlightNumber: string;
+      route: string;
+      schedule: string;
+      seatsAvailable: number;
+      fareDifferenceEur: number;
+    }
+  | { ok: false; error: string; statusCode: number }
+> {
+  const targetNum = input.newFlightNumber.trim().toUpperCase();
+  if (!/^[A-Z]{2}[0-9]{2,4}$/.test(targetNum)) {
+    return { ok: false, error: `Invalid target flight number: ${input.newFlightNumber}.`, statusCode: 400 };
+  }
+
+  try {
+    const db = getAdminDb();
+    const docId = await resolveBookingDocId(db, input.reference);
+    if (!docId) {
+      return {
+        ok: false,
+        error: 'Booking verification failed. Check both your booking reference and passenger surname.',
+        statusCode: 401,
+      };
+    }
+
+    const [bookingSnap, targetSnap] = await Promise.all([
+      runWithIamRetry(() => db.collection(BOOKINGS_COL).doc(docId).get()),
+      runWithIamRetry(() => db.collection(FLIGHTS_COL).doc(targetNum).get()),
+    ]);
+    if (!bookingSnap.exists) {
+      return { ok: false, error: 'Booking not found.', statusCode: 404 };
+    }
+    const booking = bookingSnap.data() as Booking;
+
+    const tokenMatches =
+      Boolean(input.verifiedRef) &&
+      normalizePnr(input.verifiedRef ?? '') === normalizePnr(booking.reference);
+    if (!tokenMatches) {
+      if (!input.lastName?.trim()) {
+        return {
+          ok: false,
+          error: `Verification required: passenger last name is mandatory for ${booking.reference}.`,
+          statusCode: 401,
+        };
+      }
+      let paxLast: string | undefined;
+      if (booking.passengerId) {
+        const paxSnap = await runWithIamRetry(() => db.collection(PASSENGERS_COL).doc(booking.passengerId!).get());
+        if (paxSnap.exists) paxLast = (paxSnap.data() as Passenger).lastNameNormalized;
+      }
+      const recordLast = paxLast ?? booking.lastNameNormalized ?? extractLastName(booking.passengerName);
+      if (!safeEqualNormalizedStrings(recordLast, input.lastName)) {
+        return {
+          ok: false,
+          error: 'Booking verification failed. Last name does not match this reservation.',
+          statusCode: 401,
+        };
+      }
+    }
+
+    if (booking.status === 'Refund Requested') {
+      return {
+        ok: false,
+        error: `Booking ${booking.reference} already has a refund requested and cannot be rebooked.`,
+        statusCode: 409,
+      };
+    }
+    if (!targetSnap.exists) {
+      return { ok: false, error: `Flight ${targetNum} was not found.`, statusCode: 404 };
+    }
+    const targetFlight = targetSnap.data() as Flight;
+    if (targetFlight.status === 'Cancelled' || targetFlight.seatsAvailable <= 0) {
+      return {
+        ok: false,
+        error: `Flight ${targetFlight.flightNumber} has no available seats for rebooking.`,
+        statusCode: 409,
+      };
+    }
+    if (booking.flightNumber === targetFlight.flightNumber) {
+      return {
+        ok: false,
+        error: `Booking ${booking.reference} is already booked on ${targetFlight.flightNumber}.`,
+        statusCode: 409,
+      };
+    }
+
+    return {
+      ok: true,
+      bookingReference: booking.reference,
+      passengerName: booking.passengerName,
+      previousFlightNumber: booking.flightNumber,
+      newFlightNumber: targetFlight.flightNumber,
+      route: `${targetFlight.originCode} → ${targetFlight.destinationCode}`,
+      schedule: `${targetFlight.date} ${targetFlight.departure}–${targetFlight.arrival}`,
+      seatsAvailable: targetFlight.seatsAvailable,
+      fareDifferenceEur: 0,
+    };
+  } catch (error) {
+    wrapAdminError(error);
+  }
+}
+
+export async function validateRefundCandidate(input: {
+  reference: string;
+  lastName?: string;
+  verifiedRef?: string;
+}): Promise<
+  | {
+      ok: true;
+      bookingReference: string;
+      passengerName: string;
+      previousFlightNumber: string;
+      amountEur: number;
+    }
+  | { ok: false; error: string; statusCode: number }
+> {
+  try {
+    const db = getAdminDb();
+    const docId = await resolveBookingDocId(db, input.reference);
+    if (!docId) {
+      return {
+        ok: false,
+        error: 'Booking verification failed. Check both your booking reference and passenger surname.',
+        statusCode: 401,
+      };
+    }
+
+    const bookingSnap = await runWithIamRetry(() => db.collection(BOOKINGS_COL).doc(docId).get());
+    if (!bookingSnap.exists) {
+      return { ok: false, error: 'Booking not found.', statusCode: 404 };
+    }
+    const booking = bookingSnap.data() as Booking;
+
+    const tokenMatches =
+      Boolean(input.verifiedRef) &&
+      normalizePnr(input.verifiedRef ?? '') === normalizePnr(booking.reference);
+    if (!tokenMatches) {
+      if (!input.lastName?.trim()) {
+        return {
+          ok: false,
+          error: `Verification required: passenger last name is mandatory for ${booking.reference}.`,
+          statusCode: 401,
+        };
+      }
+      let paxLast: string | undefined;
+      if (booking.passengerId) {
+        const paxSnap = await runWithIamRetry(() => db.collection(PASSENGERS_COL).doc(booking.passengerId!).get());
+        if (paxSnap.exists) paxLast = (paxSnap.data() as Passenger).lastNameNormalized;
+      }
+      const recordLast = paxLast ?? booking.lastNameNormalized ?? extractLastName(booking.passengerName);
+      if (!safeEqualNormalizedStrings(recordLast, input.lastName)) {
+        return {
+          ok: false,
+          error: 'Booking verification failed. Last name does not match this reservation.',
+          statusCode: 401,
+        };
+      }
+    }
+
+    if (booking.status === 'Refund Requested') {
+      return {
+        ok: false,
+        error: `A refund has already been requested for ${booking.reference}.`,
+        statusCode: 409,
+      };
+    }
+
+    const flight = await getFlightByNumber(booking.flightNumber);
+    const eligible =
+      flight?.status === 'Cancelled' ||
+      (flight?.delayMinutes ?? 0) >= 300 ||
+      booking.cabin !== 'Economy Standard';
+
+    if (!eligible) {
+      return {
+        ok: false,
+        error:
+          'Full online refunds apply to cancelled flights, delays of 5+ hours, Economy Flex, or Business fares.',
+        statusCode: 409,
+      };
+    }
+
+    return {
+      ok: true,
+      bookingReference: booking.reference,
+      passengerName: booking.passengerName,
+      previousFlightNumber: booking.flightNumber,
+      amountEur: booking.ticketPriceEur,
+    };
+  } catch (error) {
+    wrapAdminError(error);
+  }
+}

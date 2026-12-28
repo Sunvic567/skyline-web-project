@@ -1,8 +1,14 @@
 import crypto from 'crypto';
 
 // Read signing secret from environment; fall back to an in-memory random key
-// (never persisted to disk or .env.example).
-const TOKEN_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+// in single-instance dev mode (never persisted to disk or .env.example).
+const configuredSecret = process.env.SESSION_SECRET?.trim();
+if (!configuredSecret) {
+  console.warn(
+    '[auth] SESSION_SECRET is not set — using an ephemeral in-memory signing key. Set SESSION_SECRET in deployment secrets so booking tokens survive restarts.'
+  );
+}
+const TOKEN_SECRET = configuredSecret || crypto.randomBytes(32).toString('hex');
 const TOKEN_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 
 interface BookingTokenPayload {
@@ -89,5 +95,11 @@ export function extractBearerToken(authorizationHeader?: string): string | null 
 export function safeEqualNormalizedStrings(a: string, b: string): boolean {
   const hashA = crypto.createHash('sha256').update(a.trim().toLowerCase()).digest();
   const hashB = crypto.createHash('sha256').update(b.trim().toLowerCase()).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+export function safeEqualSecret(provided: string, expected: string): boolean {
+  const hashA = crypto.createHash('sha256').update(provided).digest();
+  const hashB = crypto.createHash('sha256').update(expected).digest();
   return crypto.timingSafeEqual(hashA, hashB);
 }

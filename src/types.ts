@@ -236,6 +236,23 @@ export interface AgentTestRun {
   checks: AgentTestCheckResult[];
 }
 
+export interface PendingTransactionConfirmation {
+  confirmationId: string;
+  type: 'rebook' | 'refund';
+  bookingReference: string;
+  passengerName: string;
+  previousFlightNumber: string;
+  newFlightNumber?: string;
+  route?: string;
+  schedule?: string;
+  seatsAvailable?: number;
+  amountEur?: number;
+  fareDifferenceEur: number;
+  reason?: string;
+  expiresAt: string;
+  status: 'pending' | 'confirmed' | 'declined' | 'expired';
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -244,6 +261,7 @@ export interface ChatMessage {
   actions?: AgentAction[];
   agentsUsed?: string[];
   receipts?: TransactionReceipt[];
+  pendingConfirmations?: PendingTransactionConfirmation[];
   error?: boolean;
 }
 

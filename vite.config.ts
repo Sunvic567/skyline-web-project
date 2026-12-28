@@ -27,6 +27,35 @@ export default defineConfig(() => {
           }
         },
       },
+      {
+        name: 'agentic-public-cors',
+        configureServer(server): void {
+          server.middlewares.use((req, res, next) => {
+            const urlPath = (req.url || '').split('?')[0];
+            const isPublicAgentic =
+              urlPath.startsWith('/agentic/') ||
+              urlPath === '/agent-manifest.json' ||
+              urlPath === '/agent-mcp.json' ||
+              urlPath === '/skybridge_airlines_network.network.json' ||
+              urlPath === '/.well-known/nsdeploy.json' ||
+              urlPath === '/.well-known/nsdeploy-agent.json';
+            if (!isPublicAgentic) {
+              next();
+              return;
+            }
+            res.setHeader('Access-Control-Allow-Origin', '*');
+            res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+            res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+            res.setHeader('Vary', 'Origin');
+            if (req.method === 'OPTIONS') {
+              res.statusCode = 204;
+              res.end();
+              return;
+            }
+            next();
+          });
+        },
+      },
     ],
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.

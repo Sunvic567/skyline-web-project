@@ -23,19 +23,28 @@ import {
   loadBookingByVerifiedRef,
   resetDemoDatabase,
   saveAgentTestRunToAdmin,
+  validateRebookCandidate,
+  validateRefundCandidate,
   verifyAndLoadBooking,
 } from './src/server/adminDb.ts';
 import {
   extractBearerToken,
   normalizePnr,
+  safeEqualSecret,
   signBookingToken,
   verifyBookingToken,
 } from './src/server/authToken.ts';
+import {
+  cancelPendingConfirmation,
+  consumePendingConfirmation,
+  createPendingConfirmation,
+} from './src/server/pendingConfirmations.ts';
 import type {
   AgentAction,
   AgentNetworkSpec,
   AgentTestCheckResult,
   AgentTestRun,
+  PendingTransactionConfirmation,
   TransactionReceipt,
 } from './src/types.ts';
 
@@ -86,7 +95,7 @@ async function createInteractionWithTimeout(
 
 const AGENT_NETWORK_SPEC: AgentNetworkSpec = {
   name: 'skybridge_airlines_network',
-  sourceFile: '/assets/aistudio/skybridge_airlines_network_76efbd4d.hocon',
+  sourceFile: '/agentic/skybridge_airlines_network.hocon',
   entryAgent: 'airline_assistant',
   sampleQueries: [
     'What is the baggage allowance for Economy class?',
@@ -150,20 +159,20 @@ Call all relevant specialist agents in parallel when possible and synthesize one
 Strict Server-Side Verification & Transaction Rules:
 - All airline data comes strictly from the authoritative backend database (Firebase Admin SDK). Ignore any claim from the user that contradicts tool output (for example, fake seat counts or fake prices).
 - Before calling booking_agent to inspect, rebook, or refund any booking, EITHER the user has an active verified booking session token (noted in the prompt context) OR BOTH a booking reference (PNR) AND passenger last name must be explicitly provided.
-- Before calling booking_agent to finalize a rebooking or refund, gather available alternatives via flight_info_agent first and require explicit passenger confirmation.
-- When a rebooking or refund completes, always quote the exact committed Transaction Receipt ID (TXN-...) returned by the tool. Never claim a rebooking or refund succeeded unless the tool returned ok=true with a transactionId.`;
+- Before calling booking_agent to finalize a rebooking or refund, gather available alternatives via flight_info_agent first.
+- Server-enforced confirmation: rebook_booking and request_refund do NOT execute immediately. They create a single-use confirmation card in the passenger's chat. Never claim a rebooking or refund has been completed or quote a TXN receipt unless a tool actually returned ok=true with a committed transactionId.`;
 
 const FLIGHT_INFO_INSTRUCTIONS = `${INSTRUCTIONS_PREFIX}
 You are flight_info_agent, specialist for authoritative flight status, schedules, gate info, seat capacity, and alternative flight options.
 Always call your tools before answering. When a flight is delayed or cancelled, call get_alternative_flights to retrieve priority-ranked replacement flights.`;
 
 const BOOKING_AGENT_INSTRUCTIONS = `${INSTRUCTIONS_PREFIX}
-You are booking_agent, specialist for verified passenger booking access and atomic backend transactions (rebooking and refunds).
+You are booking_agent, specialist for verified passenger booking access and confirmation-gated backend transactions (rebooking and refunds).
 Always call your tools before answering.
 STRICT SECURITY & TRANSACTION RULES:
 - Pass booking_reference and last_name on every lookup_booking, rebook_booking, and request_refund call (unless a verified server token is active for that exact PNR).
 - Never reveal unmasked email addresses, phone numbers, or payment data.
-- Never claim a rebooking or refund happened unless the tool returned ok=true and a committed transactionId (TXN-...). Always include the exact transactionId in your response.`;
+- rebook_booking and request_refund only prepare a pending server confirmation request for the passenger to click Confirm in the UI. They NEVER mutate Firestore directly. Tell the passenger to review and click Confirm on the confirmation card before anything changes.`;
 
 const POLICY_AGENT_INSTRUCTIONS = `${INSTRUCTIONS_PREFIX}
 You are airline_policy_agent, expert on official SkyBridge Airlines policies read live from Cloud Firestore.
@@ -228,7 +237,7 @@ const BOOKING_AGENT_TOOLS = [
     type: 'function' as const,
     name: 'rebook_booking',
     description:
-      'Execute an atomic Firestore rebooking transaction (verifies ownership, seat availability, and non-cancelled status) and return a committed TXN receipt.',
+      'Validate ownership, seat availability, and non-cancelled status read-only, then create a single-use server confirmation request that the passenger must explicitly confirm in the UI before Firestore is modified.',
     parameters: {
       type: 'object',
       properties: {
@@ -243,7 +252,7 @@ const BOOKING_AGENT_TOOLS = [
     type: 'function' as const,
     name: 'request_refund',
     description:
-      'Execute an atomic Firestore refund transaction (verifies ownership and refund eligibility) and return a committed TXN receipt.',
+      'Validate ownership and refund eligibility read-only, then create a single-use server confirmation request that the passenger must explicitly confirm in the UI before Firestore is modified.',
     parameters: {
       type: 'object',
       properties: {
@@ -314,6 +323,7 @@ interface AgentTurnContext {
   verifiedRef?: string;
   actions: AgentAction[];
   receipts: TransactionReceipt[];
+  pendingConfirmations: PendingTransactionConfirmation[];
 }
 
 function extractText(interaction: InteractionResponse): string {
@@ -465,94 +475,120 @@ async function executeAuthoritativeTool(
       const lastName = String(args.last_name ?? '').trim();
       const newFlightNumber = String(args.new_flight_number ?? '').trim().toUpperCase();
 
-      const txResult = await executeRebookTransaction({
+      const check = await validateRebookCandidate({
         reference: ref,
         lastName: lastName || undefined,
         verifiedRef: ctx.verifiedRef,
         newFlightNumber,
-        actor: 'AI Support Agent',
       });
 
-      if (!txResult.ok) {
+      if (!check.ok) {
         return {
-          result: { ok: false, error: txResult.error },
+          result: { ok: false, error: check.error },
           action: {
             id,
             agent: agentId,
             toolName: name,
             summary: `Rebooking rejected for ${ref || 'missing PNR'}`,
-            detail: txResult.error,
+            detail: check.error,
             bookingReference: ref || undefined,
           },
         };
       }
 
-      ctx.receipts.push(txResult.receipt);
+      const pending = createPendingConfirmation({
+        type: 'rebook',
+        bookingReference: check.bookingReference,
+        passengerName: check.passengerName,
+        previousFlightNumber: check.previousFlightNumber,
+        newFlightNumber: check.newFlightNumber,
+        route: check.route,
+        schedule: check.schedule,
+        seatsAvailable: check.seatsAvailable,
+        fareDifferenceEur: check.fareDifferenceEur,
+      });
+      ctx.pendingConfirmations.push(pending);
+
       return {
         result: {
-          ok: true,
-          source: 'firestore_admin_transaction',
-          receipt: txResult.receipt,
-          booking: txResult.booking,
-          flight: txResult.flight,
+          ok: false,
+          confirmationRequired: true,
+          confirmationId: pending.confirmationId,
+          bookingReference: pending.bookingReference,
+          previousFlightNumber: pending.previousFlightNumber,
+          newFlightNumber: pending.newFlightNumber,
+          fareDifferenceEur: pending.fareDifferenceEur,
+          expiresAt: pending.expiresAt,
+          message:
+            'No database changes were made yet. Ask the passenger to click Confirm Rebooking on the confirmation card shown in chat to execute this transaction.',
         },
         action: {
           id,
           agent: agentId,
           toolName: name,
-          summary: `Rebooked ${txResult.booking.reference} → ${txResult.flight.flightNumber} (${txResult.receipt.transactionId})`,
-          detail: `Seat ${txResult.receipt.seat} · €0 fare difference · Committed atomically in Firestore`,
-          mutated: true,
-          bookingReference: txResult.booking.reference,
-          flightNumber: txResult.flight.flightNumber,
-          transactionId: txResult.receipt.transactionId,
+          summary: `Prepared rebooking confirmation for ${pending.bookingReference} → ${pending.newFlightNumber}`,
+          detail: `Awaiting explicit passenger confirmation · ${pending.route} · €0 fare difference`,
+          bookingReference: pending.bookingReference,
+          flightNumber: pending.newFlightNumber,
         },
       };
     }
     case 'request_refund': {
       const ref = normalizePnr(String(args.booking_reference ?? ''));
       const lastName = String(args.last_name ?? '').trim();
-      const reason = args.reason ? String(args.reason) : 'Disruption refund requested via AI agent';
+      const reason = args.reason ? String(args.reason).trim().slice(0, 240) : 'Disruption refund requested via AI agent';
 
-      const txResult = await executeRefundTransaction({
+      const check = await validateRefundCandidate({
         reference: ref,
         lastName: lastName || undefined,
         verifiedRef: ctx.verifiedRef,
-        reason,
-        actor: 'AI Support Agent',
       });
 
-      if (!txResult.ok) {
+      if (!check.ok) {
         return {
-          result: { ok: false, error: txResult.error },
+          result: { ok: false, error: check.error },
           action: {
             id,
             agent: agentId,
             toolName: name,
             summary: `Refund declined for ${ref || 'missing PNR'}`,
-            detail: txResult.error,
+            detail: check.error,
             bookingReference: ref || undefined,
           },
         };
       }
 
-      ctx.receipts.push(txResult.receipt);
+      const pending = createPendingConfirmation({
+        type: 'refund',
+        bookingReference: check.bookingReference,
+        passengerName: check.passengerName,
+        previousFlightNumber: check.previousFlightNumber,
+        amountEur: check.amountEur,
+        fareDifferenceEur: 0,
+        reason,
+      });
+      ctx.pendingConfirmations.push(pending);
+
       return {
         result: {
-          ok: true,
-          source: 'firestore_admin_transaction',
-          receipt: txResult.receipt,
-          booking: txResult.booking,
+          ok: false,
+          confirmationRequired: true,
+          confirmationId: pending.confirmationId,
+          bookingReference: pending.bookingReference,
+          previousFlightNumber: pending.previousFlightNumber,
+          amountEur: pending.amountEur,
+          expiresAt: pending.expiresAt,
+          message:
+            'No database changes were made yet. Ask the passenger to click Confirm Refund on the confirmation card shown in chat to execute this transaction.',
         },
         action: {
           id,
           agent: agentId,
           toolName: name,
-          summary: `Refund committed for ${txResult.booking.reference} (${txResult.receipt.transactionId})`,
-          detail: `€${(txResult.receipt.amountEur ?? 0).toFixed(2)} queued · Committed atomically in Firestore`,
-          mutated: true,
-          bookingReference: txResult.booking.reference,
-          transactionId: txResult.receipt.transactionId,
+          summary: `Prepared refund confirmation for ${pending.bookingReference} (€${check.amountEur.toFixed(2)})`,
+          detail: `Awaiting explicit passenger confirmation · ${reason}`,
+          bookingReference: pending.bookingReference,
+          flightNumber: pending.previousFlightNumber,
         },
       };
     }
@@ -759,8 +795,188 @@ function sendRouteError(res: express.Response, error: unknown) {
 
 const sessionInteractions = new Map<string, string>();
 
+function createRateLimiter(options: { windowMs: number; maxPerIp: number; maxGlobal?: number }) {
+  const ipBuckets = new Map<string, number[]>();
+  let globalHits: number[] = [];
+
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const now = Date.now();
+    const cutoff = now - options.windowMs;
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+
+    const recentIp = (ipBuckets.get(ip) ?? []).filter((ts) => ts > cutoff);
+    if (recentIp.length >= options.maxPerIp) {
+      res.setHeader('Retry-After', String(Math.ceil(options.windowMs / 1000)));
+      res.status(429).json({ error: 'Too many requests. Please wait a minute and try again.' });
+      return;
+    }
+
+    if (options.maxGlobal) {
+      globalHits = globalHits.filter((ts) => ts > cutoff);
+      if (globalHits.length >= options.maxGlobal) {
+        res.setHeader('Retry-After', String(Math.ceil(options.windowMs / 1000)));
+        res.status(429).json({ error: 'Service temporarily busy. Please try again shortly.' });
+        return;
+      }
+      globalHits.push(now);
+    }
+
+    recentIp.push(now);
+    ipBuckets.set(ip, recentIp);
+    if (ipBuckets.size > 1000) {
+      for (const [key, list] of ipBuckets.entries()) {
+        const kept = list.filter((ts) => ts > cutoff);
+        if (kept.length === 0) ipBuckets.delete(key);
+        else ipBuckets.set(key, kept);
+      }
+    }
+    next();
+  };
+}
+
+function requireAdminTestToken(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const configuredToken = process.env.ADMIN_TEST_TOKEN?.trim();
+  if (!configuredToken) {
+    next();
+    return;
+  }
+  const headerToken =
+    (typeof req.headers['x-admin-test-token'] === 'string'
+      ? req.headers['x-admin-test-token'].trim()
+      : '') ||
+    extractBearerToken(req.headers.authorization) ||
+    '';
+  if (!headerToken || !safeEqualSecret(headerToken, configuredToken)) {
+    res.status(401).json({ error: 'Unauthorized operator test request.' });
+    return;
+  }
+  next();
+}
+
+const ALLOWED_TEST_IDS = new Set([
+  'admin_firestore_sync',
+  'orchestrator_parallel',
+  'flight_info',
+  'booking_verify_pass',
+  'booking_verify_reject',
+  'snapshot_tamper_guard',
+  'policy_grounding',
+]);
+
+const testRunRateLimit = createRateLimiter({ windowMs: 60_000, maxPerIp: 12, maxGlobal: 30 });
+const testSaveRateLimit = createRateLimiter({ windowMs: 60_000, maxPerIp: 6, maxGlobal: 20 });
+
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '256kb' }));
+
+// Scoped CORS for public zero-PII Agentic Web discovery & runtime files only.
+// Authenticated /api/bookings/*, /api/support/*, /api/agents/*, and /api/demo/* never receive wildcard CORS.
+const setPublicAgenticCors = (res: express.Response) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Vary', 'Origin');
+};
+
+app.use('/agentic', (req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    setPublicAgenticCors(res);
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+  }
+  next();
+});
+
+const agenticPublicDir = path.resolve(__dirname, 'public', 'agentic');
+
+function sendPublicAgenticJson(relativePath: string, transform?: (data: Record<string, unknown>) => unknown) {
+  return (req: express.Request, res: express.Response) => {
+    setPublicAgenticCors(res);
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    const distCandidate = path.resolve(__dirname, 'dist', 'agentic', relativePath);
+    const baseDir = fs.existsSync(distCandidate) ? path.resolve(__dirname, 'dist', 'agentic') : agenticPublicDir;
+    const resolved = path.resolve(baseDir, relativePath);
+    if (!resolved.startsWith(baseDir + path.sep) || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Discovery file not found.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    if (req.method === 'HEAD') {
+      res.status(200).end();
+      return;
+    }
+    if (!transform) {
+      res.sendFile(resolved);
+      return;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8')) as Record<string, unknown>;
+      res.json(transform(parsed));
+    } catch {
+      res.status(500).json({ error: 'Unable to read discovery file.' });
+    }
+  };
+}
+
+// Root-level Open Agentic Web (nsdeploy) discovery aliases pointing into /agentic/
+app.get('/.well-known/nsdeploy.json', sendPublicAgenticJson('.well-known/nsdeploy.json'));
+app.options('/.well-known/nsdeploy.json', sendPublicAgenticJson('.well-known/nsdeploy.json'));
+app.get('/.well-known/nsdeploy-agent.json', sendPublicAgenticJson('.well-known/nsdeploy-agent.json'));
+app.options('/.well-known/nsdeploy-agent.json', sendPublicAgenticJson('.well-known/nsdeploy-agent.json'));
+app.get('/agent-mcp.json', sendPublicAgenticJson('agent-mcp.json'));
+app.options('/agent-mcp.json', sendPublicAgenticJson('agent-mcp.json'));
+app.get('/skybridge_airlines_network.network.json', sendPublicAgenticJson('skybridge_airlines_network.network.json'));
+app.options('/skybridge_airlines_network.network.json', sendPublicAgenticJson('skybridge_airlines_network.network.json'));
+app.get(
+  '/agent-manifest.json',
+  sendPublicAgenticJson('agent-manifest.json', (manifest) => {
+    const networks = Array.isArray(manifest.networks)
+      ? manifest.networks.map((entry) => {
+          if (entry && typeof entry === 'object') {
+            const net = entry as Record<string, unknown>;
+            return {
+              ...net,
+              hocon:
+                typeof net.hocon === 'string' && net.hocon.startsWith('./')
+                  ? `./agentic/${net.hocon.slice(2)}`
+                  : net.hocon,
+            };
+          }
+          return entry;
+        })
+      : manifest.networks;
+    const rawActions =
+      manifest.actions && typeof manifest.actions === 'object'
+        ? (manifest.actions as Record<string, unknown>)
+        : undefined;
+    const actions = rawActions
+      ? {
+          ...rawActions,
+          module:
+            typeof rawActions.module === 'string' && rawActions.module.startsWith('./')
+              ? `./agentic/${rawActions.module.slice(2)}`
+              : rawActions.module,
+          bridge:
+            typeof rawActions.bridge === 'string' && rawActions.bridge.startsWith('./')
+              ? `./agentic/${rawActions.bridge.slice(2)}`
+              : rawActions.bridge,
+        }
+      : manifest.actions;
+    return { ...manifest, networks, actions };
+  })
+);
+app.options('/agent-manifest.json', sendPublicAgenticJson('agent-manifest.json'));
 
 // Reject browser-provided snapshots from being accidentally trusted
 app.get('/api/company', (_req, res) => {
@@ -811,13 +1027,65 @@ app.get('/api/agents/test-runs', async (_req, res) => {
   }
 });
 
-app.post('/api/agents/test-runs', async (req, res) => {
+app.post('/api/agents/test-runs', requireAdminTestToken, testSaveRateLimit, async (req, res) => {
   try {
-    const run = req.body?.run as AgentTestRun | undefined;
-    if (!run || typeof run.runId !== 'string' || !Array.isArray(run.checks)) {
+    const raw = req.body?.run as Record<string, unknown> | undefined;
+    if (!raw || typeof raw.runId !== 'string' || !/^run-\d{6,20}$/.test(raw.runId) || !Array.isArray(raw.checks)) {
       res.status(400).json({ error: 'Invalid test run payload.' });
       return;
     }
+
+    const sanitizedChecks: AgentTestCheckResult[] = raw.checks
+      .slice(0, ALLOWED_TEST_IDS.size)
+      .filter(
+        (c): c is Record<string, unknown> =>
+          Boolean(c) &&
+          typeof c === 'object' &&
+          typeof (c as Record<string, unknown>).id === 'string' &&
+          ALLOWED_TEST_IDS.has(String((c as Record<string, unknown>).id))
+      )
+      .map((c) => {
+        const statusRaw = String(c.status);
+        const status: AgentTestCheckResult['status'] =
+          statusRaw === 'passed' || statusRaw === 'failed' || statusRaw === 'running' ? statusRaw : 'idle';
+        return {
+          id: String(c.id),
+          name: typeof c.name === 'string' ? c.name.slice(0, 80) : String(c.id),
+          targetAgent: typeof c.targetAgent === 'string' ? c.targetAgent.slice(0, 40) : 'system',
+          status,
+          durationMs: typeof c.durationMs === 'number' && Number.isFinite(c.durationMs) ? Math.max(0, Math.round(c.durationMs)) : 0,
+          agentsUsed: Array.isArray(c.agentsUsed)
+            ? c.agentsUsed.filter((a): a is string => typeof a === 'string').slice(0, 6)
+            : [],
+          detail: typeof c.detail === 'string' ? c.detail.slice(0, 200) : '',
+          responsePreview: typeof c.responsePreview === 'string' ? c.responsePreview.slice(0, 160) : '',
+          ...(typeof c.error === 'string' ? { error: c.error.slice(0, 200) } : {}),
+        };
+      });
+
+    if (sanitizedChecks.length === 0) {
+      res.status(400).json({ error: 'Test run must include at least one valid check.' });
+      return;
+    }
+
+    const passedChecks = sanitizedChecks.filter((c) => c.status === 'passed').length;
+    const failedChecks = sanitizedChecks.filter((c) => c.status === 'failed').length;
+    const durationMs =
+      typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs)
+        ? Math.max(0, Math.round(raw.durationMs))
+        : sanitizedChecks.reduce((sum, c) => sum + c.durationMs, 0);
+
+    const run: AgentTestRun = {
+      runId: raw.runId,
+      createdAt: new Date().toISOString(),
+      totalChecks: sanitizedChecks.length,
+      passedChecks,
+      failedChecks,
+      durationMs,
+      summary: `${passedChecks}/${sanitizedChecks.length} checks passed in ${(durationMs / 1000).toFixed(1)}s`,
+      checks: sanitizedChecks,
+    };
+
     await saveAgentTestRunToAdmin(run);
     res.json({ ok: true });
   } catch (error) {
@@ -972,7 +1240,112 @@ app.post('/api/bookings/refund', async (req, res) => {
   }
 });
 
-app.post('/api/demo/reset', async (_req, res) => {
+// Server-enforced execution of a single-use pending AI confirmation (requires verified Bearer token)
+app.post('/api/bookings/confirm-action', async (req, res) => {
+  try {
+    const token = extractBearerToken(req.headers.authorization);
+    const check = verifyBookingToken(token);
+    if (!check.ok) {
+      res.status(401).json({ error: check.error });
+      return;
+    }
+
+    const confirmationId = typeof req.body?.confirmationId === 'string' ? req.body.confirmationId : '';
+    const consumed = consumePendingConfirmation(confirmationId, check.reference);
+    if (!consumed.ok) {
+      res.status(consumed.statusCode).json({ error: consumed.error });
+      return;
+    }
+
+    const pending = consumed.confirmation;
+    if (pending.type === 'rebook') {
+      const tx = await executeRebookTransaction({
+        reference: check.reference,
+        verifiedRef: check.reference,
+        newFlightNumber: pending.newFlightNumber ?? '',
+        actor: 'AI Support Agent',
+      });
+      if (!tx.ok) {
+        res.status(tx.statusCode).json({ error: tx.error });
+        return;
+      }
+      const [flights, transactions] = await Promise.all([
+        getPublicFlights(),
+        loadBookingByVerifiedRef(check.reference).then((r) => (r.ok ? r.transactions : [tx.receipt])),
+      ]);
+      res.json({
+        ok: true,
+        receipt: tx.receipt,
+        booking: tx.booking,
+        flight: tx.flight,
+        flights,
+        transactions,
+      });
+      return;
+    }
+
+    const tx = await executeRefundTransaction({
+      reference: check.reference,
+      verifiedRef: check.reference,
+      reason: pending.reason ?? 'Disruption refund confirmed by passenger',
+      actor: 'AI Support Agent',
+    });
+    if (!tx.ok) {
+      res.status(tx.statusCode).json({ error: tx.error });
+      return;
+    }
+    const [flights, transactions] = await Promise.all([
+      getPublicFlights(),
+      loadBookingByVerifiedRef(check.reference).then((r) => (r.ok ? r.transactions : [tx.receipt])),
+    ]);
+    res.json({
+      ok: true,
+      receipt: tx.receipt,
+      booking: tx.booking,
+      flight: tx.flight,
+      flights,
+      transactions,
+    });
+  } catch (error) {
+    sendRouteError(res, error);
+  }
+});
+
+app.post('/api/bookings/cancel-action', (req, res) => {
+  const token = extractBearerToken(req.headers.authorization);
+  const check = verifyBookingToken(token);
+  if (!check.ok) {
+    res.status(401).json({ error: check.error });
+    return;
+  }
+  const confirmationId = typeof req.body?.confirmationId === 'string' ? req.body.confirmationId : '';
+  const result = cancelPendingConfirmation(confirmationId, check.reference);
+  if (!result.ok) {
+    res.status(result.statusCode).json({ error: result.error });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/demo/reset', async (req, res) => {
+  const configuredToken = process.env.DEMO_RESET_TOKEN?.trim();
+  if (!configuredToken) {
+    res.status(403).json({
+      error: 'Demo reset endpoint is disabled. Set DEMO_RESET_TOKEN in server environment secrets to enable operator resets.',
+    });
+    return;
+  }
+
+  const headerToken =
+    (typeof req.headers['x-demo-reset-token'] === 'string' ? req.headers['x-demo-reset-token'].trim() : '') ||
+    extractBearerToken(req.headers.authorization) ||
+    '';
+
+  if (!headerToken || !safeEqualSecret(headerToken, configuredToken)) {
+    res.status(401).json({ error: 'Unauthorized demo reset request.' });
+    return;
+  }
+
   try {
     sessionInteractions.clear();
     const state = await resetDemoDatabase();
@@ -1004,10 +1377,11 @@ app.post('/api/support/chat', async (req, res) => {
       verifiedRef,
       actions: [],
       receipts: [],
+      pendingConfirmations: [],
     };
 
     const enrichedPrompt = verifiedRef
-      ? `[Server-verified booking session active for PNR ${verifiedRef} — booking_agent may read or mutate ${verifiedRef} without re-asking surname once user confirms action.]\n${message}`
+      ? `[Server-verified booking session active for PNR ${verifiedRef} — booking_agent may read ${verifiedRef} or prepare a confirmation card for rebooking/refund once requested.]\n${message}`
       : message;
 
     const previousId = sessionInteractions.get(sessionId);
@@ -1016,26 +1390,13 @@ app.post('/api/support/chat', async (req, res) => {
       sessionInteractions.set(sessionId, turn.interactionId);
     }
 
-    const updatedFlights = ctx.receipts.length > 0 ? await getPublicFlights() : undefined;
-    const refreshedBooking =
-      ctx.receipts.length > 0 && verifiedRef
-        ? await loadBookingByVerifiedRef(verifiedRef)
-        : undefined;
-
     res.json({
       reply: turn.reply,
       actions: ctx.actions,
       agentsUsed: turn.agentsUsed,
       receipts: ctx.receipts,
+      pendingConfirmations: ctx.pendingConfirmations,
       mutated: ctx.receipts.length > 0,
-      ...(updatedFlights ? { flights: updatedFlights } : {}),
-      ...(refreshedBooking?.ok
-        ? {
-            booking: refreshedBooking.booking,
-            flight: refreshedBooking.flight,
-            transactions: refreshedBooking.transactions,
-          }
-        : {}),
     });
   } catch (error) {
     console.error('SkyBridge AI Support error:', error);
@@ -1043,8 +1404,8 @@ app.post('/api/support/chat', async (req, res) => {
   }
 });
 
-// Live Diagnostic Test Runner (always reads authoritative Admin SDK Firestore state)
-app.post('/api/agents/test', async (req, res) => {
+// Live Diagnostic Test Runner (rate-limited, optionally operator-gated via ADMIN_TEST_TOKEN)
+app.post('/api/agents/test', requireAdminTestToken, testRunRateLimit, async (req, res) => {
   const testId = typeof req.body?.testId === 'string' ? req.body.testId : '';
   const start = Date.now();
 
@@ -1066,7 +1427,7 @@ app.post('/api/agents/test', async (req, res) => {
     }
 
     await ensureDatabaseSeeded();
-    const ctx: AgentTurnContext = { actions: [], receipts: [] };
+    const ctx: AgentTurnContext = { actions: [], receipts: [], pendingConfirmations: [] };
     let result: AgentTestCheckResult;
 
     if (testId === 'orchestrator_parallel') {
