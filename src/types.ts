@@ -69,6 +69,16 @@ export interface Passenger {
   homeAirport: string;
 }
 
+export interface SafePassengerProfile {
+  passengerId: string;
+  fullName: string;
+  loyaltyTier: string;
+  preferredLanguage: string;
+  homeAirport: string;
+  emailMasked: string;
+  phoneMasked: string;
+}
+
 export interface AlternativeFlightRecord {
   altId: string;
   originalFlightNumber: string;
@@ -103,6 +113,48 @@ export interface Booking {
   ticketPriceEur: number;
   loyaltyTier?: string;
   history: BookingHistoryEvent[];
+}
+
+export interface SafeBookingView {
+  reference: string;
+  passengerId?: string;
+  passengerName: string;
+  flightNumber: string;
+  originalFlightNumber?: string;
+  travelDate: string;
+  status: BookingStatusType;
+  cabin: 'Economy Standard' | 'Economy Flex' | 'Business';
+  seat: string;
+  baggage: string;
+  emailMasked: string;
+  phoneMasked: string;
+  ticketPriceEur: number;
+  loyaltyTier?: string;
+  history: BookingHistoryEvent[];
+}
+
+export interface TransactionReceipt {
+  transactionId: string;
+  type: 'rebook' | 'refund';
+  bookingReference: string;
+  previousFlightNumber?: string;
+  newFlightNumber?: string;
+  seat?: string;
+  amountEur?: number;
+  fareDifferenceEur: number;
+  status: 'committed';
+  actor: 'Passenger' | 'AI Support Agent';
+  reason?: string;
+  createdAt: string;
+}
+
+export interface VerifiedBookingSession {
+  token: string;
+  expiresAt: string;
+  booking: SafeBookingView;
+  passenger?: SafePassengerProfile;
+  flight?: Flight;
+  transactions: TransactionReceipt[];
 }
 
 export type PolicyTopic =
@@ -140,6 +192,7 @@ export interface AgentAction {
   mutated?: boolean;
   bookingReference?: string;
   flightNumber?: string;
+  transactionId?: string;
 }
 
 export interface AgentNodeSpec {
@@ -158,13 +211,6 @@ export interface AgentNetworkSpec {
   entryAgent: string;
   agents: AgentNodeSpec[];
   sampleQueries: string[];
-}
-
-export interface StateMutation {
-  type: 'rebook' | 'refund';
-  bookingReference: string;
-  booking: Booking;
-  updatedFlights: Flight[];
 }
 
 export interface AgentTestCheckResult {
@@ -197,6 +243,7 @@ export interface ChatMessage {
   timestamp: string;
   actions?: AgentAction[];
   agentsUsed?: string[];
+  receipts?: TransactionReceipt[];
   error?: boolean;
 }
 

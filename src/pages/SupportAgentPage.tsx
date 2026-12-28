@@ -1,39 +1,38 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { ArrowRight, CheckCircle2, Play, RotateCcw, Send, XCircle } from 'lucide-react';
+import {
+  ArrowRight,
+  CheckCircle2,
+  Lock,
+  Play,
+  RotateCcw,
+  Send,
+  ShieldCheck,
+  XCircle,
+} from 'lucide-react';
 import type {
   AgentAction,
   AgentNetworkSpec,
   AgentTestCheckResult,
   AgentTestRun,
-  AlternativeFlightRecord,
-  Booking,
   ChatMessage,
-  Flight,
-  Passenger,
-  TravelPolicy,
+  VerifiedBookingSession,
 } from '../types.ts';
 import { BookingStatusText, FlightStatusText } from '../components/StatusText.tsx';
-import { DataCollectionsPanel } from '../components/DataCollectionsPanel.tsx';
+import { TransactionReceiptCard } from '../components/TransactionReceiptCard.tsx';
 
 interface SupportAgentPageProps {
   agentNetwork: AgentNetworkSpec | null;
-  bookings: Booking[];
-  flights: Flight[];
-  passengers: Passenger[];
-  alternativeFlights: AlternativeFlightRecord[];
-  policies: TravelPolicy[];
+  verifiedSession: VerifiedBookingSession | null;
+  onClearVerifiedSession: () => void;
   messages: ChatMessage[];
-  contextBookingRef: string;
-  onChangeContextBookingRef: (ref: string) => void;
   onSendMessage: (text: string) => Promise<void>;
   onResetChat: () => Promise<void>;
   sending: boolean;
-  onOpenBooking: (ref: string) => void;
-  onOpenAlternatives: (flightNumber: string, bookingRef?: string) => void;
+  onOpenBooking: (ref?: string) => void;
+  onOpenAlternatives: (flightNumber: string) => void;
   testRuns: AgentTestRun[];
   onRunAgentTest: (testId: string) => Promise<AgentTestCheckResult>;
   onSaveTestRun: (run: AgentTestRun) => Promise<void>;
-  onCheckFirestore: () => Promise<{ ok: boolean; durationMs: number; detail: string }>;
 }
 
 const DEFAULT_PROMPTS = [
@@ -57,16 +56,16 @@ const TEST_DEFINITIONS: Array<{
   description: string;
 }> = [
   {
-    id: 'firestore_sync',
-    name: 'Cloud Firestore Read/Write',
-    targetAgent: 'firestore',
-    description: 'Verifies live connection to the provisioned SkyBridge Cloud Firestore database.',
+    id: 'admin_firestore_sync',
+    name: 'Admin SDK Authoritative Firestore',
+    targetAgent: 'firebase_admin',
+    description: 'Verifies server-side Firebase Admin SDK connection to Cloud Firestore.',
   },
   {
     id: 'orchestrator_parallel',
     name: 'Orchestrator Parallel Routing',
     targetAgent: 'airline_assistant',
-    description: 'Checks SB202 status + refund rule and verifies both specialists are called together.',
+    description: 'Checks SB202 status + refund rule and verifies both specialists run in parallel.',
   },
   {
     id: 'flight_info',
@@ -76,7 +75,7 @@ const TEST_DEFINITIONS: Array<{
   },
   {
     id: 'booking_verify_pass',
-    name: 'Booking PNR + Last Name Match',
+    name: 'Booking PNR + Surname Match',
     targetAgent: 'booking_agent',
     description: 'Verifies ABC123 + Smith succeeds while keeping email/phone contact PII masked.',
   },
@@ -84,13 +83,19 @@ const TEST_DEFINITIONS: Array<{
     id: 'booking_verify_reject',
     name: 'Booking Mismatch Guard',
     targetAgent: 'booking_agent',
-    description: 'Verifies ABC123 + mismatched last name is rejected without leaking seat 16A.',
+    description: 'Verifies ABC123 + mismatched surname is rejected without leaking seat 16A.',
+  },
+  {
+    id: 'snapshot_tamper_guard',
+    name: 'Snapshot Tamper Guard',
+    targetAgent: 'server_security',
+    description: 'Confirms authoritative SB204 status is read from Firestore, ignoring browser payloads.',
   },
   {
     id: 'policy_grounding',
     name: 'Policy Grounding Check',
     targetAgent: 'airline_policy_agent',
-    description: 'Confirms 10 kg carry-on, 23 kg checked bag, 24h refund, and 4h delay meal voucher rules.',
+    description: 'Confirms 10 kg carry-on, 23 kg checked bag, 24h refund, and 4h delay voucher rules.',
   },
 ];
 
@@ -191,7 +196,7 @@ function ActionTrace({
               : 'Coordinator answered directly'}
             {' · '}
             {actions.length} step{actions.length === 1 ? '' : 's'}
-            {hasMutation ? ' · Saved to cloud' : ''}
+            {hasMutation ? ' · Transaction committed' : ''}
           </span>
         </p>
         <button
@@ -233,14 +238,9 @@ function ActionTrace({
 
 export function SupportAgentPage({
   agentNetwork,
-  bookings,
-  flights,
-  passengers,
-  alternativeFlights,
-  policies,
+  verifiedSession,
+  onClearVerifiedSession,
   messages,
-  contextBookingRef,
-  onChangeContextBookingRef,
   onSendMessage,
   onResetChat,
   sending,
@@ -249,9 +249,8 @@ export function SupportAgentPage({
   testRuns,
   onRunAgentTest,
   onSaveTestRun,
-  onCheckFirestore,
 }: SupportAgentPageProps) {
-  const [activeTab, setActiveTab] = useState<'chat' | 'verify' | 'collections'>('chat');
+  const [activeTab, setActiveTab] = useState<'chat' | 'verify'>('chat');
   const [input, setInput] = useState('');
   const [showNetworkDetails, setShowNetworkDetails] = useState(false);
   const [checks, setChecks] = useState<AgentTestCheckResult[]>(() => createInitialChecks());
@@ -259,10 +258,8 @@ export function SupportAgentPage({
   const [expandedCheckId, setExpandedCheckId] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
 
-  const activeBooking = bookings.find((b) => b.reference === contextBookingRef);
-  const activeFlight = activeBooking
-    ? flights.find((f) => f.flightNumber === activeBooking.flightNumber)
-    : undefined;
+  const activeBooking = verifiedSession?.booking;
+  const activeFlight = verifiedSession?.flight;
 
   const latestAssistant = [...messages]
     .reverse()
@@ -270,7 +267,7 @@ export function SupportAgentPage({
   const lastAgentsUsed = new Set(latestAssistant?.agentsUsed ?? []);
 
   const promptSuggestions = agentNetwork?.sampleQueries?.length
-    ? [...agentNetwork.sampleQueries, 'Check booking SB-8K4M2 (Rostova) and compare replacement flights.']
+    ? agentNetwork.sampleQueries
     : DEFAULT_PROMPTS;
 
   useEffect(() => {
@@ -291,24 +288,7 @@ export function SupportAgentPage({
     setChecks((prev) =>
       prev.map((c) => (c.id === testId ? { ...c, status: 'running', error: undefined } : c))
     );
-
-    let outcome: AgentTestCheckResult;
-    if (testId === 'firestore_sync') {
-      const dbResult = await onCheckFirestore();
-      outcome = {
-        id: testId,
-        name: 'Cloud Firestore Read/Write',
-        targetAgent: 'firestore',
-        status: dbResult.ok ? 'passed' : 'failed',
-        durationMs: dbResult.durationMs,
-        agentsUsed: ['firestore'],
-        detail: dbResult.detail,
-        responsePreview: dbResult.detail,
-      };
-    } else {
-      outcome = await onRunAgentTest(testId);
-    }
-
+    const outcome = await onRunAgentTest(testId);
     setChecks((prev) => prev.map((c) => (c.id === testId ? outcome : c)));
     return outcome;
   };
@@ -318,9 +298,16 @@ export function SupportAgentPage({
     setRunningAll(true);
     const runStart = performance.now();
 
-    const collected = await Promise.all(
-      TEST_DEFINITIONS.map((def) => executeSingleCheck(def.id))
+    const instantIds = new Set(['admin_firestore_sync', 'snapshot_tamper_guard']);
+    const instantDefs = TEST_DEFINITIONS.filter((def) => instantIds.has(def.id));
+    const agentDefs = TEST_DEFINITIONS.filter((def) => !instantIds.has(def.id));
+
+    const collected: AgentTestCheckResult[] = await Promise.all(
+      instantDefs.map((def) => executeSingleCheck(def.id))
     );
+    for (const def of agentDefs) {
+      collected.push(await executeSingleCheck(def.id));
+    }
 
     const passedChecks = collected.filter((c) => c.status === 'passed').length;
     const failedChecks = collected.filter((c) => c.status === 'failed').length;
@@ -358,13 +345,15 @@ export function SupportAgentPage({
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div className="space-y-1.5">
           <p className="text-xs font-medium text-[#0F52BA]">
-            Customer Support · 4-Agent Network · Cloud Firestore Synced
+            Customer Support · 4-Agent Network · Server-Side Admin SDK
           </p>
           <h1 className="font-display text-3xl md:text-4xl font-bold text-[#0B1F3A] tracking-tight">
             SkyBridge AI Assistant
           </h1>
           <p className="text-sm text-[#475569] max-w-2xl">
-            <span className="font-mono text-xs text-[#0B1F3A]">airline_assistant</span> coordinates flight status, strict PNR + last-name booking verification, and policy specialists backed by Cloud Firestore.
+            <span className="font-mono text-xs text-[#0B1F3A]">airline_assistant</span> coordinates
+            authoritative flight lookups, verified booking transactions with receipts, and official
+            policy guidance directly on our backend.
           </p>
         </div>
 
@@ -392,17 +381,6 @@ export function SupportAgentPage({
             >
               Verify Agents
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('collections')}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'collections'
-                  ? 'bg-white text-[#0B1F3A] shadow-sm'
-                  : 'text-[#475569] hover:text-[#0B1F3A]'
-              }`}
-            >
-              Data Collections
-            </button>
           </div>
 
           {activeTab === 'chat' && (
@@ -419,25 +397,16 @@ export function SupportAgentPage({
         </div>
       </div>
 
-      {activeTab === 'collections' ? (
-        <DataCollectionsPanel
-          flights={flights}
-          bookings={bookings}
-          passengers={passengers}
-          alternativeFlights={alternativeFlights}
-          policies={policies}
-          onOpenBooking={onOpenBooking}
-          onOpenAlternatives={onOpenAlternatives}
-        />
-      ) : activeTab === 'verify' ? (
+      {activeTab === 'verify' ? (
         <div className="space-y-6">
           <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">
               <h2 className="font-display text-xl font-bold text-[#0B1F3A]">
-                Live Agent & Database Test Runner
+                Live Agent & Security Test Runner
               </h2>
               <p className="text-sm text-[#475569]">
-                Runs real end-to-end checks against all four agents, strict PNR + last-name guards, and Cloud Firestore.
+                Runs end-to-end checks against Admin SDK Firestore access, PNR + surname verification,
+                snapshot tamper protection, and all four agents.
               </p>
               {(passedCount > 0 || failedCount > 0) && (
                 <p className="text-xs font-mono tabular-nums text-[#334155] pt-1">
@@ -542,14 +511,14 @@ export function SupportAgentPage({
             </div>
           </div>
 
-          {/* Saved Firestore Verification History */}
           <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 space-y-4">
             <h3 className="font-display text-lg font-bold text-[#0B1F3A]">
               Recent Saved Verification Runs
             </h3>
             {testRuns.length === 0 ? (
               <p className="text-sm text-[#64748B]">
-                No verification runs recorded yet. Click Run All Tests to save the first cloud-persisted diagnostic summary.
+                No verification runs recorded yet. Click Run All Tests to save the first diagnostic
+                summary.
               </p>
             ) : (
               <ul className="divide-y divide-[#F1F5F9]">
@@ -610,6 +579,17 @@ export function SupportAgentPage({
                       ) : (
                         <>
                           <FormattedMessage content={msg.content} />
+                          {msg.receipts && msg.receipts.length > 0 && (
+                            <div className="mt-3 space-y-2.5">
+                              {msg.receipts.map((receipt) => (
+                                <TransactionReceiptCard
+                                  key={receipt.transactionId}
+                                  receipt={receipt}
+                                  compact
+                                />
+                              ))}
+                            </div>
+                          )}
                           {msg.actions && (
                             <ActionTrace actions={msg.actions} agentsUsed={msg.agentsUsed} />
                           )}
@@ -626,7 +606,7 @@ export function SupportAgentPage({
                     airline_assistant
                   </span>
                   <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-2xl px-5 py-3.5 text-sm text-[#475569]">
-                    Coordinating specialist agents…
+                    Querying authoritative records & coordinating specialists…
                   </div>
                 </div>
               )}
@@ -697,12 +677,15 @@ export function SupportAgentPage({
                   }`}
                 >
                   <div className="flex items-baseline justify-between gap-2">
-                    <span className="font-mono font-semibold text-[#0B1F3A]">airline_assistant</span>
+                    <span className="font-mono font-semibold text-[#0B1F3A]">
+                      airline_assistant
+                    </span>
                     <span className="text-[#0F52BA] font-medium">Coordinator</span>
                   </div>
                   {showNetworkDetails && (
                     <p className="text-[#475569] mt-1 leading-relaxed">
-                      Requires PNR + last name before calling booking_agent; coordinates specialists in parallel.
+                      Requires verified booking token or PNR + surname before calling booking_agent;
+                      reads authoritative backend data only.
                     </p>
                   )}
                 </div>
@@ -746,34 +729,19 @@ export function SupportAgentPage({
             </div>
 
             <div className="bg-white border border-[#E2E8F0] rounded-2xl p-5 space-y-4">
-              <div className="space-y-1">
-                <label
-                  htmlFor="agent-booking-context"
-                  className="block font-display text-base font-bold text-[#0B1F3A]"
-                >
-                  Active Trip Reference
-                </label>
-                <p className="text-xs text-[#64748B]">
-                  Sidebar selection is unverified — the agent still asks for your matching last name.
-                </p>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-base font-bold text-[#0B1F3A]">
+                  Verified Trip Session
+                </h2>
+                {activeBooking ? (
+                  <ShieldCheck className="w-4 h-4 text-[#047857] shrink-0" aria-hidden="true" />
+                ) : (
+                  <Lock className="w-4 h-4 text-[#64748B] shrink-0" aria-hidden="true" />
+                )}
               </div>
 
-              <select
-                id="agent-booking-context"
-                value={contextBookingRef}
-                onChange={(e) => onChangeContextBookingRef(e.target.value)}
-                className="w-full h-10 px-3 bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg text-sm text-[#0B1F3A] focus:outline-none focus:border-[#0F52BA]"
-              >
-                <option value="">No specific booking selected</option>
-                {bookings.map((b) => (
-                  <option key={b.reference} value={b.reference}>
-                    {b.reference} — {b.passengerName} ({b.flightNumber})
-                  </option>
-                ))}
-              </select>
-
-              {activeBooking && activeFlight && (
-                <div className="pt-3 border-t border-[#E2E8F0] space-y-3 text-sm">
+              {activeBooking && activeFlight ? (
+                <div className="space-y-3 text-sm">
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <p className="font-medium text-[#0B1F3A]">{activeBooking.passengerName}</p>
@@ -813,15 +781,35 @@ export function SupportAgentPage({
                       activeFlight.status === 'Delayed') && (
                       <button
                         type="button"
-                        onClick={() =>
-                          onOpenAlternatives(activeFlight.flightNumber, activeBooking.reference)
-                        }
+                        onClick={() => onOpenAlternatives(activeFlight.flightNumber)}
                         className="w-full py-2 px-3 text-xs font-medium text-[#0F52BA] bg-[#F8FAFC] hover:bg-[#F1F5F9] rounded-lg transition-colors cursor-pointer"
                       >
                         Compare Alternative Flights
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={onClearVerifiedSession}
+                      className="w-full py-2 px-3 text-xs font-medium text-[#475569] hover:text-[#0B1F3A] bg-[#F8FAFC] hover:bg-[#F1F5F9] rounded-lg transition-colors cursor-pointer"
+                    >
+                      Lock Trip Session
+                    </button>
                   </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <p className="text-xs text-[#475569] leading-relaxed">
+                    Booking records are protected on the server. Provide your PNR and last name in
+                    chat, or verify your booking first in Manage Booking.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => onOpenBooking()}
+                    className="w-full py-2 px-3 text-xs font-medium text-[#0B1F3A] bg-white border border-[#CBD5E1] hover:border-[#0F52BA] rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    Verify in Manage Booking
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               )}
             </div>

@@ -1,51 +1,54 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { ArrowRight, CheckCircle2, Search } from 'lucide-react';
-import type { Booking, Flight } from '../types.ts';
+import { ArrowRight, CheckCircle2, Lock, ShieldCheck } from 'lucide-react';
+import type { TransactionReceipt, VerifiedBookingSession } from '../types.ts';
 import { BookingStatusText, FlightStatusText } from '../components/StatusText.tsx';
+import { TransactionReceiptCard } from '../components/TransactionReceiptCard.tsx';
 
 interface ManageBookingPageProps {
-  bookings: Booking[];
-  flights: Flight[];
+  verifiedSession: VerifiedBookingSession | null;
   initialReference?: string;
-  onInspectAlternatives: (flightNumber: string, bookingRef: string) => void;
-  onRequestRefund: (reference: string, reason: string) => Promise<{ ok: boolean; error?: string }>;
-  onAskAgent: (prompt: string, bookingRef?: string) => void;
+  onVerifyBooking: (
+    reference: string,
+    lastName: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onClearVerifiedSession: () => void;
+  onInspectAlternatives: (flightNumber: string) => void;
+  onRequestRefund: (
+    reason: string
+  ) => Promise<{ ok: boolean; receipt?: TransactionReceipt; error?: string }>;
+  onAskAgent: (prompt: string) => void;
 }
 
 export function ManageBookingPage({
-  bookings,
-  flights,
+  verifiedSession,
   initialReference = '',
+  onVerifyBooking,
+  onClearVerifiedSession,
   onInspectAlternatives,
   onRequestRefund,
   onAskAgent,
 }: ManageBookingPageProps) {
-  const [inputRef, setInputRef] = useState(initialReference || 'SB-8K4M2');
-  const [selectedRef, setSelectedRef] = useState(initialReference || 'SB-8K4M2');
+  const [inputRef, setInputRef] = useState(initialReference);
+  const [lastName, setLastName] = useState('');
+  const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState('');
   const [refundOpen, setRefundOpen] = useState(false);
   const [refundReason, setRefundReason] = useState('Cancelled flight — prefer full refund');
   const [refundSubmitting, setRefundSubmitting] = useState(false);
+  const [latestReceipt, setLatestReceipt] = useState<TransactionReceipt | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   useEffect(() => {
     if (initialReference) {
       setInputRef(initialReference);
-      setSelectedRef(initialReference);
       setError('');
-      setFeedback(null);
     }
   }, [initialReference]);
 
-  const activeBooking = bookings.find(
-    (b) =>
-      b.reference.toUpperCase() === selectedRef.trim().toUpperCase() ||
-      b.reference.toUpperCase().replace('-', '') === selectedRef.trim().toUpperCase().replace('-', '')
-  );
-
-  const activeFlight = activeBooking
-    ? flights.find((f) => f.flightNumber === activeBooking.flightNumber)
-    : undefined;
+  const activeBooking = verifiedSession?.booking;
+  const activeFlight = verifiedSession?.flight;
+  const activePassenger = verifiedSession?.passenger;
+  const transactions = verifiedSession?.transactions ?? [];
 
   const canRefundFull = Boolean(
     activeBooking &&
@@ -55,38 +58,40 @@ export function ManageBookingPage({
         activeBooking.cabin !== 'Economy Standard')
   );
 
-  const handleLookup = (e: FormEvent) => {
+  const handleVerifySubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const trimmed = inputRef.trim().toUpperCase();
-    if (!trimmed) {
-      setError('Enter a booking reference such as SB-8K4M2.');
+    const cleanedRef = inputRef.trim().toUpperCase();
+    const cleanedLast = lastName.trim();
+    if (!cleanedRef || !cleanedLast) {
+      setError('Enter both your booking reference (PNR) and passenger surname.');
       return;
     }
-    const found = bookings.find(
-      (b) =>
-        b.reference.toUpperCase() === trimmed ||
-        b.reference.toUpperCase().replace('-', '') === trimmed.replace('-', '')
-    );
-    if (!found) {
-      setError(`No fictional reservation found for "${trimmed}". Select one of the sample references below.`);
-      return;
-    }
+    setVerifying(true);
     setError('');
     setFeedback(null);
-    setSelectedRef(found.reference);
+    setLatestReceipt(null);
+    const result = await onVerifyBooking(cleanedRef, cleanedLast);
+    setVerifying(false);
+    if (result.ok) {
+      setLastName('');
+      setRefundOpen(false);
+    } else {
+      setError(result.error ?? 'We could not verify those booking details. Please check and try again.');
+    }
   };
 
   const handleConfirmRefund = async () => {
     if (!activeBooking) return;
     setRefundSubmitting(true);
     setFeedback(null);
-    const result = await onRequestRefund(activeBooking.reference, refundReason);
+    const result = await onRequestRefund(refundReason);
     setRefundSubmitting(false);
     setRefundOpen(false);
     if (result.ok) {
+      if (result.receipt) setLatestReceipt(result.receipt);
       setFeedback({
         type: 'success',
-        message: `Full refund request submitted for ${activeBooking.reference} (€${activeBooking.ticketPriceEur}). Funds return in 3–7 business days.`,
+        message: `Full refund committed for ${activeBooking.reference} (€${activeBooking.ticketPriceEur.toFixed(2)}). Funds return in 3–7 business days.`,
       });
     } else {
       setFeedback({
@@ -99,25 +104,51 @@ export function ManageBookingPage({
   return (
     <div className="max-w-[1200px] mx-auto px-5 md:px-8 py-10 md:py-12 space-y-8">
       <div className="space-y-2">
-        <p className="text-xs font-medium text-[#0F52BA]">Reservations · Demo Passenger Database</p>
+        <p className="text-xs font-medium text-[#0F52BA]">Reservations · Server-Side Verification</p>
         <h1 className="font-display text-3xl md:text-4xl font-bold text-[#0B1F3A] tracking-tight">
           Manage Booking
         </h1>
         <p className="text-sm md:text-base text-[#475569] max-w-2xl">
-          Retrieve a reservation to check passenger details, baggage allowance, disruption status,
-          rebooking options, and refund eligibility.
+          Verify your booking reference and surname on our server to view your reservation, masked
+          contact details, disruption options, and committed transaction receipts.
         </p>
       </div>
 
-      {/* Lookup Bar */}
+      {/* Verification Form */}
       <div className="bg-white border border-[#E2E8F0] rounded-2xl p-5 md:p-6 space-y-4">
-        <form onSubmit={handleLookup} className="flex flex-col sm:flex-row gap-3">
-          <div className="relative flex-1 max-w-md">
-            <Search
-              className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-              aria-hidden="true"
-            />
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs text-[#334155]">
+            <ShieldCheck className="w-4 h-4 text-[#0F52BA] shrink-0" aria-hidden="true" />
+            <span>
+              {activeBooking
+                ? `Verified session active for ${activeBooking.reference} (in-memory only).`
+                : 'No account required. Both PNR and matching surname are verified before any booking data is released.'}
+            </span>
+          </div>
+          {activeBooking && (
+            <button
+              type="button"
+              onClick={() => {
+                onClearVerifiedSession();
+                setLatestReceipt(null);
+                setFeedback(null);
+                setRefundOpen(false);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#334155] bg-[#F8FAFC] hover:bg-[#F1F5F9] border border-[#CBD5E1] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-auto"
+            >
+              <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+              Lock Booking
+            </button>
+          )}
+        </div>
+
+        <form onSubmit={handleVerifySubmit} className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+          <div className="sm:col-span-5">
+            <label htmlFor="verify-pnr" className="sr-only">
+              Booking reference
+            </label>
             <input
+              id="verify-pnr"
               type="text"
               value={inputRef}
               onChange={(e) => {
@@ -125,16 +156,34 @@ export function ManageBookingPage({
                 if (error) setError('');
               }}
               placeholder="Booking reference (e.g. SB-8K4M2)"
-              aria-label="Booking reference"
-              className="w-full h-11 pl-10 pr-4 bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg font-mono text-sm text-[#0B1F3A] uppercase placeholder:normal-case placeholder:font-sans placeholder:text-[#64748B] focus:outline-none focus:border-[#0F52BA] focus:ring-2 focus:ring-[#0F52BA]/15"
+              className="w-full h-11 px-4 bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg font-mono text-sm text-[#0B1F3A] uppercase placeholder:normal-case placeholder:font-sans placeholder:text-[#64748B] focus:outline-none focus:border-[#0F52BA] focus:ring-2 focus:ring-[#0F52BA]/15"
             />
           </div>
-          <button
-            type="submit"
-            className="h-11 px-6 bg-[#0F52BA] hover:bg-[#0B4399] text-white text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Retrieve Booking
-          </button>
+          <div className="sm:col-span-4">
+            <label htmlFor="verify-surname" className="sr-only">
+              Passenger surname
+            </label>
+            <input
+              id="verify-surname"
+              type="text"
+              value={lastName}
+              onChange={(e) => {
+                setLastName(e.target.value);
+                if (error) setError('');
+              }}
+              placeholder="Last name (e.g. Rostova)"
+              className="w-full h-11 px-4 bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg text-sm text-[#0B1F3A] placeholder:text-[#64748B] focus:outline-none focus:border-[#0F52BA] focus:ring-2 focus:ring-[#0F52BA]/15"
+            />
+          </div>
+          <div className="sm:col-span-3">
+            <button
+              type="submit"
+              disabled={verifying}
+              className="w-full h-11 px-6 bg-[#0F52BA] hover:bg-[#0B4399] text-white text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+            >
+              {verifying ? 'Verifying…' : 'Verify & Open'}
+            </button>
+          </div>
         </form>
 
         {error && (
@@ -143,31 +192,11 @@ export function ManageBookingPage({
           </p>
         )}
 
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <span className="text-xs text-[#64748B] mr-1">Demo bookings:</span>
-          {bookings.map((b) => {
-            const active = activeBooking?.reference === b.reference;
-            return (
-              <button
-                key={b.reference}
-                type="button"
-                onClick={() => {
-                  setInputRef(b.reference);
-                  setSelectedRef(b.reference);
-                  setError('');
-                  setFeedback(null);
-                }}
-                className={`px-3 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  active
-                    ? 'bg-[#0B1F3A] text-white border-[#0B1F3A]'
-                    : 'bg-[#F8FAFC] text-[#334155] border-[#E2E8F0] hover:border-[#94A3B8]'
-                }`}
-              >
-                <span className="font-mono">{b.reference}</span> · {b.passengerName.split(' ')[0]} ({b.flightNumber})
-              </button>
-            );
-          })}
-        </div>
+        <p className="text-xs text-[#64748B]">
+          Sample demo pairs: <span className="font-mono">ABC123 / Smith</span>,{' '}
+          <span className="font-mono">SB-8K4M2 / Rostova</span>,{' '}
+          <span className="font-mono">SB-1N5Q4 / Vermeer</span>.
+        </p>
       </div>
 
       {feedback && (
@@ -184,8 +213,21 @@ export function ManageBookingPage({
         </div>
       )}
 
-      {/* Booking Dossier */}
-      {activeBooking && (
+      {latestReceipt && <TransactionReceiptCard receipt={latestReceipt} />}
+
+      {/* Booking Dossier (only rendered when server-verified) */}
+      {!activeBooking ? (
+        <div className="bg-white border border-[#E2E8F0] rounded-2xl p-10 text-center space-y-2">
+          <Lock className="w-6 h-6 text-[#64748B] mx-auto" aria-hidden="true" />
+          <p className="font-display text-lg font-semibold text-[#0B1F3A]">
+            Reservation details are protected
+          </p>
+          <p className="text-sm text-[#475569] max-w-md mx-auto">
+            Enter both your PNR and matching surname above. Bookings are locked at the database
+            level and only released by the server after verification.
+          </p>
+        </div>
+      ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           <div className="lg:col-span-8 space-y-6">
             <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 md:p-8 space-y-6">
@@ -209,7 +251,6 @@ export function ManageBookingPage({
                 </div>
               </div>
 
-              {/* Flight Summary Block */}
               {activeFlight && (
                 <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-5 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
@@ -224,7 +265,8 @@ export function ManageBookingPage({
                           )}
                       </p>
                       <p className="text-xs text-[#64748B] mt-0.5">
-                        {activeFlight.aircraft} · {activeFlight.terminal} · Gate {activeFlight.gate ?? 'TBD'}
+                        {activeFlight.aircraft} · {activeFlight.terminal} · Gate{' '}
+                        {activeFlight.gate ?? 'TBD'}
                       </p>
                     </div>
                     <FlightStatusText
@@ -267,15 +309,18 @@ export function ManageBookingPage({
                 </div>
               )}
 
-              {/* Passenger Details Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 text-sm pt-2">
                 <div className="space-y-1">
-                  <p className="text-xs text-[#64748B]">Email Address</p>
-                  <p className="text-[#0B1F3A]">{activeBooking.email}</p>
+                  <p className="text-xs text-[#64748B]">Email Address (masked)</p>
+                  <p className="font-mono text-[#0B1F3A]">
+                    {activePassenger?.emailMasked ?? activeBooking.emailMasked}
+                  </p>
                 </div>
                 <div className="space-y-1">
-                  <p className="text-xs text-[#64748B]">Phone Number</p>
-                  <p className="font-mono tabular-nums text-[#0B1F3A]">{activeBooking.phone}</p>
+                  <p className="text-xs text-[#64748B]">Phone Number (masked)</p>
+                  <p className="font-mono tabular-nums text-[#0B1F3A]">
+                    {activePassenger?.phoneMasked ?? activeBooking.phoneMasked}
+                  </p>
                 </div>
                 <div className="space-y-1">
                   <p className="text-xs text-[#64748B]">Baggage Allowance</p>
@@ -290,6 +335,29 @@ export function ManageBookingPage({
               </div>
             </div>
 
+            {/* Transaction Receipts History */}
+            <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 md:p-8 space-y-4">
+              <div className="flex items-baseline justify-between gap-2">
+                <h3 className="font-display text-lg font-bold text-[#0B1F3A]">
+                  Committed Transaction Receipts
+                </h3>
+                <span className="font-mono tabular-nums text-xs text-[#64748B]">
+                  {transactions.length} recorded
+                </span>
+              </div>
+              {transactions.length === 0 ? (
+                <p className="text-sm text-[#64748B]">
+                  No rebooking or refund transactions have been executed on this reservation yet.
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {transactions.map((tx) => (
+                    <TransactionReceiptCard key={tx.transactionId} receipt={tx} compact />
+                  ))}
+                </div>
+              )}
+            </div>
+
             {/* Activity History */}
             <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 md:p-8 space-y-5">
               <h3 className="font-display text-lg font-bold text-[#0B1F3A]">
@@ -297,7 +365,10 @@ export function ManageBookingPage({
               </h3>
               <ol className="divide-y divide-[#F1F5F9]">
                 {activeBooking.history.map((event, idx) => (
-                  <li key={`${event.timestamp}-${idx}`} className="py-4 first:pt-0 last:pb-0 space-y-1">
+                  <li
+                    key={`${event.timestamp}-${idx}`}
+                    className="py-4 first:pt-0 last:pb-0 space-y-1"
+                  >
                     <div className="flex flex-wrap items-baseline justify-between gap-2">
                       <p className="text-sm font-semibold text-[#0B1F3A]">{event.title}</p>
                       <span className="font-mono tabular-nums text-xs text-[#64748B]">
@@ -311,7 +382,6 @@ export function ManageBookingPage({
             </div>
           </div>
 
-          {/* Right Action Panel */}
           <aside className="lg:col-span-4 space-y-4">
             <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 space-y-4">
               <h3 className="font-display text-lg font-bold text-[#0B1F3A]">
@@ -322,7 +392,7 @@ export function ManageBookingPage({
                   ? 'Because this flight is cancelled, you qualify for a free same-day rebooking or a 100% cash refund.'
                   : activeFlight?.status === 'Delayed'
                   ? 'This flight is delayed. You can inspect alternative departures or confirm meal/compensation eligibility.'
-                  : 'Your reservation is confirmed. You can still review policy options or ask our AI assistant any question.'}
+                  : 'Your reservation is confirmed. You can review policy options or ask our AI assistant any question.'}
               </p>
 
               <div className="space-y-2.5 pt-2">
@@ -330,8 +400,7 @@ export function ManageBookingPage({
                   type="button"
                   onClick={() =>
                     onAskAgent(
-                      `Please check my booking ${activeBooking.reference} and explain my best options right now.`,
-                      activeBooking.reference
+                      `Please check my verified booking ${activeBooking.reference} and explain my best options right now.`
                     )
                   }
                   className="w-full py-2.5 px-4 bg-[#0F52BA] hover:bg-[#0B4399] text-white text-sm font-medium rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
@@ -340,18 +409,15 @@ export function ManageBookingPage({
                   <ArrowRight className="w-4 h-4" />
                 </button>
 
-                {activeFlight &&
-                  activeBooking.status !== 'Refund Requested' && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onInspectAlternatives(activeFlight.flightNumber, activeBooking.reference)
-                      }
-                      className="w-full py-2.5 px-4 bg-white border border-[#CBD5E1] hover:border-[#0F52BA] text-[#0B1F3A] text-sm font-medium rounded-lg transition-colors cursor-pointer"
-                    >
-                      View Replacement Flights
-                    </button>
-                  )}
+                {activeFlight && activeBooking.status !== 'Refund Requested' && (
+                  <button
+                    type="button"
+                    onClick={() => onInspectAlternatives(activeFlight.flightNumber)}
+                    className="w-full py-2.5 px-4 bg-white border border-[#CBD5E1] hover:border-[#0F52BA] text-[#0B1F3A] text-sm font-medium rounded-lg transition-colors cursor-pointer"
+                  >
+                    View Replacement Flights
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -367,7 +433,8 @@ export function ManageBookingPage({
 
               {!canRefundFull && activeBooking.status !== 'Refund Requested' && (
                 <p className="text-xs text-[#64748B]">
-                  Full online refunds apply to cancelled flights, delays of 5+ hours, Economy Flex, or Business fares.
+                  Full online refunds apply to cancelled flights, delays of 5+ hours, Economy Flex,
+                  or Business fares.
                 </p>
               )}
 
@@ -384,7 +451,7 @@ export function ManageBookingPage({
                   </label>
                   <p className="text-xs text-[#475569]">
                     Confirming cancels {activeBooking.reference} and queues €
-                    {activeBooking.ticketPriceEur.toFixed(2)} back to your original payment method.
+                    {activeBooking.ticketPriceEur.toFixed(2)} inside an atomic server transaction.
                   </p>
                   <div className="flex gap-2">
                     <button

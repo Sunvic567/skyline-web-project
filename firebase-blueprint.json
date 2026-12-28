@@ -139,6 +139,29 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["initialized", "seedVersion", "updatedAt"]
+    },
+    "TransactionReceipt": {
+      "title": "TransactionReceipt",
+      "description": "Immutable server-committed receipt for every rebooking or refund transaction.",
+      "type": "object",
+      "properties": {
+        "transactionId": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[A-Z0-9\\-]+$" },
+        "type": { "type": "string", "enum": ["rebook", "refund"] },
+        "bookingReference": { "type": "string", "minLength": 5, "maxLength": 12, "pattern": "^[A-Z0-9\\-]+$" },
+        "previousFlightNumber": { "type": "string", "maxLength": 10 },
+        "newFlightNumber": { "type": "string", "maxLength": 10 },
+        "seat": { "type": "string", "maxLength": 6 },
+        "amountEur": { "type": "number" },
+        "fareDifferenceEur": { "type": "number" },
+        "status": { "type": "string", "enum": ["committed"] },
+        "actor": { "type": "string", "enum": ["Passenger", "AI Support Agent"] },
+        "reason": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "transactionId", "type", "bookingReference", "status",
+        "actor", "fareDifferenceEur", "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -168,7 +191,11 @@
     },
     "/demoMeta/{metaId}": {
       "schema": { "$ref": "#/entities/DemoMeta" },
-      "description": "Demo seed sentinel."
+      "description": "Server-only demo seed sentinel."
+    },
+    "/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/TransactionReceipt" },
+      "description": "Server-only immutable receipts for rebooking and refund transactions."
     }
   }
 }

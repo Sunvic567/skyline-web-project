@@ -4,24 +4,15 @@ import type {
   AgentTestCheckResult,
   AgentTestRun,
   AlternativeFlightRecord,
-  Booking,
   ChatMessage,
   CompanyInfo,
   Flight,
   PageRoute,
-  Passenger,
   PolicyTopic,
-  StateMutation,
+  TransactionReceipt,
   TravelPolicy,
+  VerifiedBookingSession,
 } from './types.ts';
-import {
-  checkFirestoreRoundTrip,
-  loadCloudState,
-  normalizeLastName,
-  persistRebookOrRefund,
-  saveAgentTestRun,
-  seedCloudState,
-} from './lib/firestoreStore.ts';
 import { SiteHeader } from './components/SiteHeader.tsx';
 import { SiteFooter } from './components/SiteFooter.tsx';
 import { HomePage } from './pages/HomePage.tsx';
@@ -36,20 +27,13 @@ function formatClock(): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-function nowCet(): string {
-  const d = new Date();
-  const hh = String(d.getUTCHours() + 1).padStart(2, '0');
-  const mm = String(d.getUTCMinutes()).padStart(2, '0');
-  return `2026-12-26 ${hh}:${mm} CET`;
-}
-
 function createInitialGreeting(): ChatMessage {
   return {
     id: 'msg-welcome',
     role: 'assistant',
     timestamp: formatClock(),
     content:
-      'Welcome to **SkyBridge Airlines**. I coordinate our Flight Info, Booking, and Policy specialists — backed by Cloud Firestore.\n\nTry asking about **SB101**, **SB202**, Economy baggage limits, or verify your trip by providing **both** your PNR and last name (for example, **ABC123** and **Smith**). Use the **Verify Agents** tab above to run live tests against all four agents.',
+      'Welcome to **SkyBridge Airlines**. I coordinate our Flight Info, Booking, and Policy specialists directly against authoritative Cloud Firestore records via our server.\n\nTry asking about **SB101**, **SB202**, Economy baggage limits, or verify your booking by sharing **both** your PNR and last name (for example, **ABC123** and **Smith**). Use the **Verify Agents** tab above to run live checks.',
   };
 }
 
@@ -71,8 +55,6 @@ export default function App() {
   const [company, setCompany] = useState<CompanyInfo | null>(null);
   const [agentNetwork, setAgentNetwork] = useState<AgentNetworkSpec | null>(null);
   const [flights, setFlights] = useState<Flight[]>([]);
-  const [bookings, setBookings] = useState<Booking[]>([]);
-  const [passengers, setPassengers] = useState<Passenger[]>([]);
   const [alternativeFlights, setAlternativeFlights] = useState<AlternativeFlightRecord[]>([]);
   const [policies, setPolicies] = useState<TravelPolicy[]>([]);
   const [testRuns, setTestRuns] = useState<AgentTestRun[]>([]);
@@ -80,64 +62,81 @@ export default function App() {
   const [loadError, setLoadError] = useState('');
   const [resettingDemo, setResettingDemo] = useState(false);
 
+  // Server-verified booking session stored strictly in React memory (never localStorage)
+  const [verifiedSession, setVerifiedSession] = useState<VerifiedBookingSession | null>(null);
+
   // Cross-page navigation context
   const [flightSearchSeed, setFlightSearchSeed] = useState('');
-  const [bookingRefSeed, setBookingRefSeed] = useState('ABC123');
+  const [bookingRefSeed, setBookingRefSeed] = useState('');
   const [altFlightSeed, setAltFlightSeed] = useState('SB204');
-  const [altBookingSeed, setAltBookingSeed] = useState('');
   const [policyTopicSeed, setPolicyTopicSeed] = useState<PolicyTopic>('cancellation');
 
   // Support agent state
   const sessionIdRef = useRef<string>('default-session');
   const [messages, setMessages] = useState<ChatMessage[]>(() => [createInitialGreeting()]);
-  const [contextBookingRef, setContextBookingRef] = useState('');
   const [sendingMessage, setSendingMessage] = useState(false);
 
   const loadInitialData = useCallback(async () => {
     try {
       setLoadError('');
-      const [companyRes, networkRes, seedRes] = await Promise.all([
-        fetch('/api/company'),
-        fetch('/api/agents/network'),
-        fetch('/api/seed'),
-      ]);
-      if (!companyRes.ok || !networkRes.ok || !seedRes.ok) {
-        throw new Error('Could not reach SkyBridge Airlines backend.');
+      setLoading(true);
+      const [companyRes, networkRes, flightsRes, altsRes, policiesRes, testRunsRes] =
+        await Promise.all([
+          fetch('/api/company'),
+          fetch('/api/agents/network'),
+          fetch('/api/flights'),
+          fetch('/api/alternative-flights'),
+          fetch('/api/policies'),
+          fetch('/api/agents/test-runs'),
+        ]);
+
+      const checkError = async (res: Response) => {
+        if (res.ok) return null;
+        try {
+          const payload = await res.json();
+          return payload?.error ?? `Request failed (${res.status}).`;
+        } catch {
+          return `Request failed (${res.status}).`;
+        }
+      };
+
+      const errors = (
+        await Promise.all([
+          checkError(companyRes),
+          checkError(networkRes),
+          checkError(flightsRes),
+          checkError(altsRes),
+          checkError(policiesRes),
+        ])
+      ).filter((e): e is string => Boolean(e));
+
+      if (errors.length > 0) {
+        throw new Error(errors[0]);
       }
-      const [companyData, networkData, seedData] = await Promise.all([
+
+      const [companyData, networkData, flightsData, altsData, policiesData] = await Promise.all([
         companyRes.json(),
         networkRes.json(),
-        seedRes.json(),
+        flightsRes.json(),
+        altsRes.json(),
+        policiesRes.json(),
       ]);
 
       setCompany(companyData);
       setAgentNetwork(networkData);
+      setFlights(Array.isArray(flightsData.flights) ? flightsData.flights : []);
+      setAlternativeFlights(
+        Array.isArray(altsData.alternativeFlights) ? altsData.alternativeFlights : []
+      );
+      setPolicies(Array.isArray(policiesData.policies) ? policiesData.policies : []);
 
-      const seedFlights: Flight[] = seedData.flights ?? [];
-      const seedBookings: Booking[] = (seedData.bookings ?? []).map((b: Booking) => ({
-        ...b,
-        lastNameNormalized: b.lastNameNormalized ?? normalizeLastName(b.passengerName),
-      }));
-      const seedPassengers: Passenger[] = seedData.passengers ?? [];
-      const seedAlternativeFlights: AlternativeFlightRecord[] = seedData.alternativeFlights ?? [];
-      const seedPolicies: TravelPolicy[] = seedData.policies ?? [];
-
-      const cloud = await loadCloudState({
-        flights: seedFlights,
-        bookings: seedBookings,
-        passengers: seedPassengers,
-        alternativeFlights: seedAlternativeFlights,
-        policies: seedPolicies,
-      });
-      setFlights(cloud.flights);
-      setBookings(cloud.bookings);
-      setPassengers(cloud.passengers);
-      setAlternativeFlights(cloud.alternativeFlights);
-      setPolicies(cloud.policies);
-      setTestRuns(cloud.testRuns);
+      if (testRunsRes.ok) {
+        const testRunsData = await testRunsRes.json();
+        setTestRuns(Array.isArray(testRunsData.testRuns) ? testRunsData.testRuns : []);
+      }
     } catch (err) {
       setLoadError(
-        err instanceof Error ? err.message : 'Unable to load cloud database state.'
+        err instanceof Error ? err.message : 'Unable to reach SkyBridge Airlines server.'
       );
     } finally {
       setLoading(false);
@@ -159,16 +158,13 @@ export default function App() {
     navigate('status');
   };
 
-  const handleLookupBooking = (reference: string) => {
-    setBookingRefSeed(reference);
-    setContextBookingRef(reference.toUpperCase());
+  const handleLookupBooking = (reference?: string) => {
+    if (reference) setBookingRefSeed(reference.toUpperCase());
     navigate('booking');
   };
 
-  const handleInspectAlternatives = (flightNumber: string, bookingRef?: string) => {
+  const handleInspectAlternatives = (flightNumber: string) => {
     setAltFlightSeed(flightNumber);
-    setAltBookingSeed(bookingRef ?? '');
-    if (bookingRef) setContextBookingRef(bookingRef);
     navigate('alternatives');
   };
 
@@ -177,148 +173,146 @@ export default function App() {
     navigate('policies');
   };
 
-  const handleRebook = async (
+  const handleVerifyBooking = async (
     reference: string,
-    newFlightNumber: string
+    lastName: string
   ): Promise<{ ok: boolean; error?: string }> => {
-    const booking = bookings.find(
-      (b) => b.reference.toUpperCase() === reference.trim().toUpperCase()
-    );
-    if (!booking) return { ok: false, error: `Booking ${reference} not found.` };
-    const targetFlight = flights.find(
-      (f) => f.flightNumber.toUpperCase() === newFlightNumber.trim().toUpperCase()
-    );
-    if (!targetFlight) return { ok: false, error: `Flight ${newFlightNumber} not found.` };
-    if (targetFlight.status === 'Cancelled' || targetFlight.seatsAvailable <= 0) {
-      return { ok: false, error: `Flight ${targetFlight.flightNumber} has no available seats.` };
-    }
-    if (booking.flightNumber === targetFlight.flightNumber) {
-      return { ok: false, error: `${booking.reference} is already booked on ${targetFlight.flightNumber}.` };
-    }
-
-    const previousFlight = flights.find((f) => f.flightNumber === booking.flightNumber);
-    const updatedFlights: Flight[] = [];
-    if (previousFlight && previousFlight.status !== 'Cancelled') {
-      updatedFlights.push({
-        ...previousFlight,
-        seatsAvailable: previousFlight.seatsAvailable + 1,
-      });
-    }
-    updatedFlights.push({
-      ...targetFlight,
-      seatsAvailable: Math.max(0, targetFlight.seatsAvailable - 1),
-    });
-
-    const updatedBooking: Booking = {
-      ...booking,
-      originalFlightNumber: booking.originalFlightNumber ?? booking.flightNumber,
-      flightNumber: targetFlight.flightNumber,
-      status: 'Rebooked',
-      seat:
-        targetFlight.cabinClasses.includes('Business') && booking.cabin === 'Business'
-          ? '3A'
-          : '14C',
-      history: [
-        {
-          timestamp: nowCet(),
-          title: `Rebooked onto ${targetFlight.flightNumber}`,
-          detail: `Moved from ${booking.flightNumber} to ${targetFlight.flightNumber} (${targetFlight.originCode} → ${targetFlight.destinationCode}, ${targetFlight.departure}–${targetFlight.arrival}). Fare difference waived.`,
-          actor: 'Passenger' as const,
-        },
-        ...booking.history,
-      ].slice(0, 25),
-    };
-
     try {
-      await persistRebookOrRefund(updatedBooking, updatedFlights);
-      setBookings((prev) =>
-        prev.map((b) => (b.reference === updatedBooking.reference ? updatedBooking : b))
-      );
-      setFlights((prev) =>
-        prev.map((f) => updatedFlights.find((uf) => uf.flightNumber === f.flightNumber) ?? f)
-      );
+      const res = await fetch('/api/bookings/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reference, lastName }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: data.error ?? 'Could not verify booking details.',
+        };
+      }
+      setVerifiedSession({
+        token: data.token,
+        expiresAt: data.expiresAt,
+        booking: data.booking,
+        passenger: data.passenger,
+        flight: data.flight,
+        transactions: Array.isArray(data.transactions) ? data.transactions : [],
+      });
       return { ok: true };
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to save rebooking to Cloud Firestore.',
+        error: err instanceof Error ? err.message : 'Network error verifying reservation.',
+      };
+    }
+  };
+
+  const handleClearVerifiedSession = () => {
+    setVerifiedSession(null);
+  };
+
+  const handleRebook = async (
+    newFlightNumber: string
+  ): Promise<{ ok: boolean; receipt?: TransactionReceipt; error?: string }> => {
+    if (!verifiedSession) {
+      return { ok: false, error: 'Verify your booking reference and surname first.' };
+    }
+    try {
+      const res = await fetch('/api/bookings/rebook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${verifiedSession.token}`,
+        },
+        body: JSON.stringify({
+          reference: verifiedSession.booking.reference,
+          newFlightNumber,
+        }),
+      });
+      const data = await res.json();
+      if (res.status === 401) {
+        setVerifiedSession(null);
+        return { ok: false, error: data.error ?? 'Verification expired. Please verify again.' };
+      }
+      if (!res.ok) {
+        return { ok: false, error: data.error ?? 'Unable to complete rebooking.' };
+      }
+      if (Array.isArray(data.flights)) setFlights(data.flights);
+      setVerifiedSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              booking: data.booking ?? prev.booking,
+              flight: data.flight ?? prev.flight,
+              transactions: Array.isArray(data.transactions)
+                ? data.transactions
+                : data.receipt
+                ? [data.receipt, ...prev.transactions]
+                : prev.transactions,
+            }
+          : null
+      );
+      return { ok: true, receipt: data.receipt };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to reach rebooking service.',
       };
     }
   };
 
   const handleRequestRefund = async (
-    reference: string,
     reason: string
-  ): Promise<{ ok: boolean; error?: string }> => {
-    const booking = bookings.find(
-      (b) => b.reference.toUpperCase() === reference.trim().toUpperCase()
-    );
-    if (!booking) return { ok: false, error: `Booking ${reference} not found.` };
-    if (booking.status === 'Refund Requested') {
-      return { ok: false, error: 'A refund has already been requested for this reservation.' };
+  ): Promise<{ ok: boolean; receipt?: TransactionReceipt; error?: string }> => {
+    if (!verifiedSession) {
+      return { ok: false, error: 'Verify your booking reference and surname first.' };
     }
-    const flight = flights.find((f) => f.flightNumber === booking.flightNumber);
-    const eligible =
-      flight?.status === 'Cancelled' ||
-      (flight?.delayMinutes ?? 0) >= 300 ||
-      booking.cabin !== 'Economy Standard';
-    if (!eligible) {
-      return {
-        ok: false,
-        error:
-          'Full online refunds apply to cancelled flights, delays of 5+ hours, Economy Flex, or Business fares.',
-      };
-    }
-
-    const updatedFlights: Flight[] = [];
-    if (flight && flight.status !== 'Cancelled') {
-      updatedFlights.push({
-        ...flight,
-        seatsAvailable: flight.seatsAvailable + 1,
-      });
-    }
-
-    const updatedBooking: Booking = {
-      ...booking,
-      status: 'Refund Requested',
-      history: [
-        {
-          timestamp: nowCet(),
-          title: 'Full refund requested',
-          detail: `Refund of €${booking.ticketPriceEur} queued to original payment method (3–7 business days). Reason: ${reason}.`,
-          actor: 'Passenger' as const,
-        },
-        ...booking.history,
-      ].slice(0, 25),
-    };
-
     try {
-      await persistRebookOrRefund(updatedBooking, updatedFlights);
-      setBookings((prev) =>
-        prev.map((b) => (b.reference === updatedBooking.reference ? updatedBooking : b))
-      );
-      if (updatedFlights.length > 0) {
-        setFlights((prev) =>
-          prev.map((f) => updatedFlights.find((uf) => uf.flightNumber === f.flightNumber) ?? f)
-        );
+      const res = await fetch('/api/bookings/refund', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${verifiedSession.token}`,
+        },
+        body: JSON.stringify({
+          reference: verifiedSession.booking.reference,
+          reason,
+        }),
+      });
+      const data = await res.json();
+      if (res.status === 401) {
+        setVerifiedSession(null);
+        return { ok: false, error: data.error ?? 'Verification expired. Please verify again.' };
       }
-      return { ok: true };
+      if (!res.ok) {
+        return { ok: false, error: data.error ?? 'Unable to submit refund request.' };
+      }
+      if (Array.isArray(data.flights)) setFlights(data.flights);
+      setVerifiedSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              booking: data.booking ?? prev.booking,
+              flight: data.flight ?? prev.flight,
+              transactions: Array.isArray(data.transactions)
+                ? data.transactions
+                : data.receipt
+                ? [data.receipt, ...prev.transactions]
+                : prev.transactions,
+            }
+          : null
+      );
+      return { ok: true, receipt: data.receipt };
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to save refund request to Cloud Firestore.',
+        error: err instanceof Error ? err.message : 'Unable to reach refund service.',
       };
-    }
-  };
-
-  const applyServerMutations = async (mutations: StateMutation[]) => {
-    for (const mut of mutations) {
-      await persistRebookOrRefund(mut.booking, mut.updatedFlights);
     }
   };
 
   const sendAgentMessage = useCallback(
-    async (text: string, overrideBookingRef?: string) => {
+    async (text: string) => {
       const userMsg: ChatMessage = {
         id: `u-${Date.now()}`,
         role: 'user',
@@ -328,22 +322,18 @@ export default function App() {
       setMessages((prev) => [...prev, userMsg]);
       setSendingMessage(true);
 
-      const bookingRefToSend =
-        overrideBookingRef !== undefined ? overrideBookingRef : contextBookingRef;
-
       try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (verifiedSession?.token) {
+          headers.Authorization = `Bearer ${verifiedSession.token}`;
+        }
+
         const res = await fetch('/api/support/chat', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             message: text,
             sessionId: sessionIdRef.current,
-            contextBookingRef: bookingRefToSend,
-            flightsSnapshot: flights,
-            bookingsSnapshot: bookings,
-            passengersSnapshot: passengers,
-            alternativeFlightsSnapshot: alternativeFlights,
-            policiesSnapshot: policies,
           }),
         });
         const data = await res.json();
@@ -351,10 +341,22 @@ export default function App() {
           throw new Error(data.error ?? 'Unable to reach SkyBridge AI Assistant.');
         }
 
-        if (Array.isArray(data.mutations) && data.mutations.length > 0) {
-          await applyServerMutations(data.mutations);
-          if (Array.isArray(data.flights)) setFlights(data.flights);
-          if (Array.isArray(data.bookings)) setBookings(data.bookings);
+        if (Array.isArray(data.flights)) {
+          setFlights(data.flights);
+        }
+        if (data.booking && verifiedSession) {
+          setVerifiedSession((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  booking: data.booking,
+                  flight: data.flight ?? prev.flight,
+                  transactions: Array.isArray(data.transactions)
+                    ? data.transactions
+                    : prev.transactions,
+                }
+              : null
+          );
         }
 
         const botMsg: ChatMessage = {
@@ -364,6 +366,7 @@ export default function App() {
           timestamp: formatClock(),
           actions: Array.isArray(data.actions) ? data.actions : [],
           agentsUsed: Array.isArray(data.agentsUsed) ? data.agentsUsed : ['airline_assistant'],
+          receipts: Array.isArray(data.receipts) ? data.receipts : [],
         };
         setMessages((prev) => [...prev, botMsg]);
       } catch (err) {
@@ -382,13 +385,12 @@ export default function App() {
         setSendingMessage(false);
       }
     },
-    [contextBookingRef, flights, bookings, passengers, alternativeFlights, policies]
+    [verifiedSession]
   );
 
-  const handleAskAgent = (prompt: string, bookingRef?: string) => {
-    if (bookingRef) setContextBookingRef(bookingRef);
+  const handleAskAgent = (prompt: string) => {
     navigate('support');
-    void sendAgentMessage(prompt, bookingRef);
+    void sendAgentMessage(prompt);
   };
 
   const handleResetChat = async () => {
@@ -406,30 +408,12 @@ export default function App() {
       const res = await fetch('/api/demo/reset', { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
-        const resetFlights: Flight[] = data.flights ?? [];
-        const resetBookings: Booking[] = (data.bookings ?? []).map((b: Booking) => ({
-          ...b,
-          lastNameNormalized: b.lastNameNormalized ?? normalizeLastName(b.passengerName),
-        }));
-        const resetPassengers: Passenger[] = data.passengers ?? [];
-        const resetAlternatives: AlternativeFlightRecord[] = data.alternativeFlights ?? [];
-        const resetPolicies: TravelPolicy[] = data.policies ?? [];
-
-        await seedCloudState(
-          {
-            flights: resetFlights,
-            bookings: resetBookings,
-            passengers: resetPassengers,
-            alternativeFlights: resetAlternatives,
-            policies: resetPolicies,
-          },
-          { resetExisting: true }
-        );
-        setFlights(resetFlights);
-        setBookings(resetBookings);
-        setPassengers(resetPassengers);
-        setAlternativeFlights(resetAlternatives);
-        setPolicies(resetPolicies);
+        if (Array.isArray(data.flights)) setFlights(data.flights);
+        if (Array.isArray(data.alternativeFlights)) {
+          setAlternativeFlights(data.alternativeFlights);
+        }
+        if (Array.isArray(data.policies)) setPolicies(data.policies);
+        setVerifiedSession(null);
         setMessages([createInitialGreeting()]);
       }
     } finally {
@@ -438,20 +422,29 @@ export default function App() {
   };
 
   const handleRunAgentTest = async (testId: string): Promise<AgentTestCheckResult> => {
-    const res = await fetch('/api/agents/test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        testId,
-        flightsSnapshot: flights,
-        bookingsSnapshot: bookings,
-        passengersSnapshot: passengers,
-        alternativeFlightsSnapshot: alternativeFlights,
-        policiesSnapshot: policies,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok || !data.result) {
+    try {
+      const res = await fetch('/api/agents/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ testId }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.result) {
+        return {
+          id: testId,
+          name: testId,
+          targetAgent: 'system',
+          status: 'failed',
+          durationMs: 0,
+          agentsUsed: [],
+          detail: data.error ?? 'Agent test endpoint failed.',
+          responsePreview: '',
+          error: data.error,
+        };
+      }
+      return data.result as AgentTestCheckResult;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Network error during test check.';
       return {
         id: testId,
         name: testId,
@@ -459,17 +452,22 @@ export default function App() {
         status: 'failed',
         durationMs: 0,
         agentsUsed: [],
-        detail: data.error ?? 'Agent test endpoint failed.',
+        detail: msg,
         responsePreview: '',
-        error: data.error,
+        error: msg,
       };
     }
-    return data.result as AgentTestCheckResult;
   };
 
   const handleSaveTestRun = async (run: AgentTestRun) => {
-    await saveAgentTestRun(run);
-    setTestRuns((prev) => [run, ...prev].slice(0, 6));
+    const res = await fetch('/api/agents/test-runs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run }),
+    });
+    if (res.ok) {
+      setTestRuns((prev) => [run, ...prev].slice(0, 6));
+    }
   };
 
   return (
@@ -480,18 +478,18 @@ export default function App() {
         {loading ? (
           <div className="max-w-[1200px] mx-auto px-5 md:px-8 py-20 text-center space-y-2">
             <p className="font-display text-lg font-semibold text-[#0B1F3A]">
-              Loading SkyBridge Airlines from Cloud Firestore…
+              Loading SkyBridge Airlines…
             </p>
             <p className="text-sm text-[#64748B]">
-              Syncing flights, bookings, passengers, alternative_flights, and airline_policies.
+              Fetching authoritative schedules, replacement options, and travel policies.
             </p>
           </div>
         ) : loadError ? (
-          <div className="max-w-[600px] mx-auto px-5 py-20 text-center space-y-4">
+          <div className="max-w-[680px] mx-auto px-5 py-20 text-center space-y-4">
             <p className="font-display text-xl font-bold text-[#0B1F3A]">
-              Connection interrupted
+              Server database access required
             </p>
-            <p className="text-sm text-[#475569]">{loadError}</p>
+            <p className="text-sm text-[#475569] leading-relaxed">{loadError}</p>
             <button
               type="button"
               onClick={loadInitialData}
@@ -507,7 +505,7 @@ export default function App() {
             onNavigate={navigate}
             onSearchFlight={handleSearchFlight}
             onLookupBooking={handleLookupBooking}
-            onInspectAlternatives={(flightNumber) => handleInspectAlternatives(flightNumber)}
+            onInspectAlternatives={handleInspectAlternatives}
             onOpenPolicy={handleOpenPolicy}
             onAskAgent={handleAskAgent}
           />
@@ -515,14 +513,15 @@ export default function App() {
           <FlightStatusPage
             flights={flights}
             initialSearch={flightSearchSeed}
-            onInspectAlternatives={(flightNumber) => handleInspectAlternatives(flightNumber)}
-            onAskAgent={(prompt) => handleAskAgent(prompt)}
+            onInspectAlternatives={handleInspectAlternatives}
+            onAskAgent={handleAskAgent}
           />
         ) : route === 'booking' ? (
           <ManageBookingPage
-            bookings={bookings}
-            flights={flights}
+            verifiedSession={verifiedSession}
             initialReference={bookingRefSeed}
+            onVerifyBooking={handleVerifyBooking}
+            onClearVerifiedSession={handleClearVerifiedSession}
             onInspectAlternatives={handleInspectAlternatives}
             onRequestRefund={handleRequestRefund}
             onAskAgent={handleAskAgent}
@@ -530,10 +529,11 @@ export default function App() {
         ) : route === 'alternatives' ? (
           <AlternativeFlightsPage
             flights={flights}
-            bookings={bookings}
             alternativeFlights={alternativeFlights}
+            verifiedSession={verifiedSession}
             initialDisruptedFlight={altFlightSeed}
-            initialBookingRef={altBookingSeed}
+            onVerifyBooking={handleVerifyBooking}
+            onClearVerifiedSession={handleClearVerifiedSession}
             onRebook={handleRebook}
             onAskAgent={handleAskAgent}
           />
@@ -541,20 +541,15 @@ export default function App() {
           <PoliciesPage
             policies={policies}
             initialTopic={policyTopicSeed}
-            onAskAgent={(prompt) => handleAskAgent(prompt)}
+            onAskAgent={handleAskAgent}
           />
         ) : (
           <SupportAgentPage
             agentNetwork={agentNetwork}
-            bookings={bookings}
-            flights={flights}
-            passengers={passengers}
-            alternativeFlights={alternativeFlights}
-            policies={policies}
+            verifiedSession={verifiedSession}
+            onClearVerifiedSession={handleClearVerifiedSession}
             messages={messages}
-            contextBookingRef={contextBookingRef}
-            onChangeContextBookingRef={setContextBookingRef}
-            onSendMessage={(text) => sendAgentMessage(text)}
+            onSendMessage={sendAgentMessage}
             onResetChat={handleResetChat}
             sending={sendingMessage}
             onOpenBooking={handleLookupBooking}
@@ -562,7 +557,6 @@ export default function App() {
             testRuns={testRuns}
             onRunAgentTest={handleRunAgentTest}
             onSaveTestRun={handleSaveTestRun}
-            onCheckFirestore={checkFirestoreRoundTrip}
           />
         )}
       </main>

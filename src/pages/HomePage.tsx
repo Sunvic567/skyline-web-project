@@ -12,7 +12,7 @@ interface HomePageProps {
   onLookupBooking: (reference: string) => void;
   onInspectAlternatives: (flightNumber: string) => void;
   onOpenPolicy: (topic: PolicyTopic) => void;
-  onAskAgent: (prompt: string, bookingRef?: string) => void;
+  onAskAgent: (prompt: string) => void;
 }
 
 export function HomePage({
@@ -185,7 +185,7 @@ export function HomePage({
                         onClick={() => onLookupBooking('SB-8K4M2')}
                         className="font-mono text-[#0B1F3A] hover:text-[#0F52BA] underline underline-offset-2 cursor-pointer"
                       >
-                        SB-8K4M2 (Elena Rostova)
+                        SB-8K4M2 (verify surname)
                       </button>
                       <span aria-hidden="true">·</span>
                       <button
@@ -193,7 +193,7 @@ export function HomePage({
                         onClick={() => onLookupBooking('SB-1N5Q4')}
                         className="font-mono text-[#0B1F3A] hover:text-[#0F52BA] underline underline-offset-2 cursor-pointer"
                       >
-                        SB-1N5Q4 (Delayed)
+                        SB-1N5Q4 (verify surname)
                       </button>
                     </>
                   )}
@@ -228,8 +228,7 @@ export function HomePage({
                   type="button"
                   onClick={() =>
                     onAskAgent(
-                      'My flight SB204 from Amsterdam to London was cancelled. What are my best replacement flights and refund rights?',
-                      'SB-8K4M2'
+                      'My flight SB204 from Amsterdam to London was cancelled. What are my best replacement flights and refund rights?'
                     )
                   }
                   className="inline-flex items-center gap-2 px-4 py-2.5 bg-white text-[#0B1F3A] hover:bg-slate-100 text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-auto"

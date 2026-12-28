@@ -1,28 +1,38 @@
-import { useEffect, useState } from 'react';
-import { ArrowRight, CheckCircle2 } from 'lucide-react';
-import type { AlternativeFlightRecord, Booking, Flight } from '../types.ts';
+import { useEffect, useState, type FormEvent } from 'react';
+import { ArrowRight, CheckCircle2, Lock, ShieldCheck } from 'lucide-react';
+import type {
+  AlternativeFlightRecord,
+  Flight,
+  TransactionReceipt,
+  VerifiedBookingSession,
+} from '../types.ts';
 import { MEDIA } from '../lib/media.ts';
 import { FlightStatusText, ResilientImage } from '../components/StatusText.tsx';
+import { TransactionReceiptCard } from '../components/TransactionReceiptCard.tsx';
 
 interface AlternativeFlightsPageProps {
   flights: Flight[];
-  bookings: Booking[];
   alternativeFlights: AlternativeFlightRecord[];
+  verifiedSession: VerifiedBookingSession | null;
   initialDisruptedFlight?: string;
-  initialBookingRef?: string;
-  onRebook: (
+  onVerifyBooking: (
     reference: string,
-    newFlightNumber: string
+    lastName: string
   ) => Promise<{ ok: boolean; error?: string }>;
-  onAskAgent: (prompt: string, bookingRef?: string) => void;
+  onClearVerifiedSession: () => void;
+  onRebook: (
+    newFlightNumber: string
+  ) => Promise<{ ok: boolean; receipt?: TransactionReceipt; error?: string }>;
+  onAskAgent: (prompt: string) => void;
 }
 
 export function AlternativeFlightsPage({
   flights,
-  bookings,
   alternativeFlights,
+  verifiedSession,
   initialDisruptedFlight = 'SB204',
-  initialBookingRef = '',
+  onVerifyBooking,
+  onClearVerifiedSession,
   onRebook,
   onAskAgent,
 }: AlternativeFlightsPageProps) {
@@ -33,8 +43,12 @@ export function AlternativeFlightsPage({
   const [selectedOriginFlightNum, setSelectedOriginFlightNum] = useState(
     initialDisruptedFlight || 'SB204'
   );
-  const [selectedBookingRef, setSelectedBookingRef] = useState(initialBookingRef || '');
+  const [verifyPnr, setVerifyPnr] = useState('');
+  const [verifyLastName, setVerifyLastName] = useState('');
+  const [verifying, setVerifying] = useState(false);
+  const [verifyError, setVerifyError] = useState('');
   const [submittingFlight, setSubmittingFlight] = useState<string | null>(null);
+  const [latestReceipt, setLatestReceipt] = useState<TransactionReceipt | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   useEffect(() => {
@@ -44,11 +58,7 @@ export function AlternativeFlightsPage({
     }
   }, [initialDisruptedFlight]);
 
-  useEffect(() => {
-    if (initialBookingRef) {
-      setSelectedBookingRef(initialBookingRef);
-    }
-  }, [initialBookingRef]);
+  const activeBooking = verifiedSession?.booking;
 
   const sourceFlight =
     flights.find((f) => f.flightNumber === selectedOriginFlightNum) ?? disruptedList[0];
@@ -81,36 +91,45 @@ export function AlternativeFlightsPage({
       })()
     : [];
 
-  const matchingBookings = sourceFlight
-    ? bookings.filter(
-        (b) =>
-          (b.flightNumber === sourceFlight.flightNumber ||
-            b.originalFlightNumber === sourceFlight.flightNumber) &&
-          b.status !== 'Refund Requested'
-      )
-    : [];
-
-  const effectiveBookingRef =
-    selectedBookingRef && matchingBookings.some((b) => b.reference === selectedBookingRef)
-      ? selectedBookingRef
-      : matchingBookings[0]?.reference ?? '';
+  const handleInlineVerify = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanedRef = verifyPnr.trim().toUpperCase();
+    const cleanedLast = verifyLastName.trim();
+    if (!cleanedRef || !cleanedLast) {
+      setVerifyError('Enter both your PNR and matching surname to unlock rebooking.');
+      return;
+    }
+    setVerifying(true);
+    setVerifyError('');
+    setFeedback(null);
+    const result = await onVerifyBooking(cleanedRef, cleanedLast);
+    setVerifying(false);
+    if (result.ok) {
+      setVerifyPnr('');
+      setVerifyLastName('');
+    } else {
+      setVerifyError(result.error ?? 'Could not verify booking details.');
+    }
+  };
 
   const handleConfirmRebook = async (targetFlightNumber: string) => {
-    if (!effectiveBookingRef) {
+    if (!activeBooking) {
       setFeedback({
         type: 'error',
-        message: 'Select a passenger reservation above before confirming a rebooking.',
+        message: 'Verify your booking reference and surname above before confirming a rebooking.',
       });
       return;
     }
     setSubmittingFlight(targetFlightNumber);
     setFeedback(null);
-    const result = await onRebook(effectiveBookingRef, targetFlightNumber);
+    setLatestReceipt(null);
+    const result = await onRebook(targetFlightNumber);
     setSubmittingFlight(null);
     if (result.ok) {
+      if (result.receipt) setLatestReceipt(result.receipt);
       setFeedback({
         type: 'success',
-        message: `Reservation ${effectiveBookingRef} has been rebooked onto ${targetFlightNumber}. Seat inventory and booking history are updated.`,
+        message: `Reservation ${activeBooking.reference} has been atomically rebooked onto ${targetFlightNumber}. Seat inventory and booking receipt are updated.`,
       });
     } else {
       setFeedback({
@@ -129,9 +148,8 @@ export function AlternativeFlightsPage({
             Alternative Flights
           </h1>
           <p className="text-sm md:text-base text-[#475569] leading-relaxed max-w-xl">
-            Compare replacement departures for cancelled or delayed flights. Change fees and fare
-            differences are waived automatically, and checked bags are re-tagged on same-day
-            SkyBridge connections.
+            Compare replacement departures for cancelled or delayed flights. Verify your PNR and
+            surname to execute a confirmed server-side rebooking with an immutable receipt.
           </p>
           <div className="flex flex-wrap gap-2 pt-2">
             {disruptedList.map((df) => {
@@ -150,7 +168,8 @@ export function AlternativeFlightsPage({
                       : 'bg-white text-[#334155] border-[#E2E8F0] hover:border-[#94A3B8]'
                   }`}
                 >
-                  <span className="font-mono">{df.flightNumber}</span> · {df.originCode} → {df.destinationCode} ({df.status})
+                  <span className="font-mono">{df.flightNumber}</span> · {df.originCode} →{' '}
+                  {df.destinationCode} ({df.status})
                 </button>
               );
             })}
@@ -180,53 +199,103 @@ export function AlternativeFlightsPage({
         </div>
       )}
 
-      {/* Affected Flight & Passenger Selector */}
+      {latestReceipt && <TransactionReceiptCard receipt={latestReceipt} />}
+
+      {/* Affected Flight & Inline Verification Bar */}
       {sourceFlight && (
-        <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-6">
-          <div className="space-y-1">
-            <p className="text-xs text-[#64748B]">Original Affected Flight</p>
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="font-mono tabular-nums text-xl font-bold text-[#0B1F3A]">
-                {sourceFlight.flightNumber}
-              </span>
-              <span className="text-sm text-[#334155]">
-                {sourceFlight.origin} ({sourceFlight.originCode}) → {sourceFlight.destination} ({sourceFlight.destinationCode})
-              </span>
-              <span className="text-sm font-mono tabular-nums text-[#64748B]">
-                {sourceFlight.departure}–{sourceFlight.arrival}
-              </span>
-              <FlightStatusText
-                status={sourceFlight.status}
-                delayMinutes={sourceFlight.delayMinutes}
-              />
+        <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 space-y-5">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <p className="text-xs text-[#64748B]">Original Affected Flight</p>
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="font-mono tabular-nums text-xl font-bold text-[#0B1F3A]">
+                  {sourceFlight.flightNumber}
+                </span>
+                <span className="text-sm text-[#334155]">
+                  {sourceFlight.origin} ({sourceFlight.originCode}) → {sourceFlight.destination} (
+                  {sourceFlight.destinationCode})
+                </span>
+                <span className="text-sm font-mono tabular-nums text-[#64748B]">
+                  {sourceFlight.departure}–{sourceFlight.arrival}
+                </span>
+                <FlightStatusText
+                  status={sourceFlight.status}
+                  delayMinutes={sourceFlight.delayMinutes}
+                />
+              </div>
+              {sourceFlight.statusReason && (
+                <p className="text-xs text-[#475569]">{sourceFlight.statusReason}</p>
+              )}
             </div>
-            {sourceFlight.statusReason && (
-              <p className="text-xs text-[#475569]">{sourceFlight.statusReason}</p>
-            )}
           </div>
 
-          {matchingBookings.length > 0 && (
-            <div className="md:w-80 shrink-0 space-y-1.5">
-              <label
-                htmlFor="booking-select"
-                className="block text-xs font-medium text-[#475569]"
-              >
-                Rebook passenger reservation
-              </label>
-              <select
-                id="booking-select"
-                value={effectiveBookingRef}
-                onChange={(e) => setSelectedBookingRef(e.target.value)}
-                className="w-full h-10 px-3 bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg text-sm text-[#0B1F3A] focus:outline-none focus:border-[#0F52BA]"
-              >
-                {matchingBookings.map((b) => (
-                  <option key={b.reference} value={b.reference}>
-                    {b.reference} — {b.passengerName} ({b.status})
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+          <div className="pt-4 border-t border-[#E2E8F0]">
+            {activeBooking ? (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-sm text-[#0B1F3A]">
+                  <ShieldCheck className="w-4 h-4 text-[#047857] shrink-0" aria-hidden="true" />
+                  <span>
+                    Ready to rebook <span className="font-mono font-semibold">{activeBooking.reference}</span>{' '}
+                    ({activeBooking.flightNumber} · {activeBooking.status})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onClearVerifiedSession}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#334155] bg-[#F8FAFC] hover:bg-[#F1F5F9] border border-[#CBD5E1] rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                  Switch / Lock Booking
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <p className="text-xs font-medium text-[#334155]">
+                  Verify your reservation to enable instant server-side rebooking (e.g.{' '}
+                  <span className="font-mono">SB-8K4M2 / Rostova</span>)
+                </p>
+                <form
+                  onSubmit={handleInlineVerify}
+                  className="grid grid-cols-1 sm:grid-cols-12 gap-3"
+                >
+                  <input
+                    type="text"
+                    value={verifyPnr}
+                    onChange={(e) => {
+                      setVerifyPnr(e.target.value);
+                      if (verifyError) setVerifyError('');
+                    }}
+                    placeholder="PNR (e.g. SB-8K4M2)"
+                    aria-label="Booking reference"
+                    className="sm:col-span-4 h-10 px-3 bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg font-mono text-sm text-[#0B1F3A] uppercase placeholder:normal-case placeholder:font-sans placeholder:text-[#64748B] focus:outline-none focus:border-[#0F52BA]"
+                  />
+                  <input
+                    type="text"
+                    value={verifyLastName}
+                    onChange={(e) => {
+                      setVerifyLastName(e.target.value);
+                      if (verifyError) setVerifyError('');
+                    }}
+                    placeholder="Last name (e.g. Rostova)"
+                    aria-label="Passenger last name"
+                    className="sm:col-span-5 h-10 px-3 bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg text-sm text-[#0B1F3A] placeholder:text-[#64748B] focus:outline-none focus:border-[#0F52BA]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={verifying}
+                    className="sm:col-span-3 h-10 px-4 bg-[#0B1F3A] hover:bg-[#1E293B] text-white text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+                  >
+                    {verifying ? 'Verifying…' : 'Verify Booking'}
+                  </button>
+                </form>
+                {verifyError && (
+                  <p className="text-xs text-[#B91C1C]" role="alert">
+                    {verifyError}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -252,10 +321,10 @@ export function AlternativeFlightsPage({
               const isAirportSwitch = record
                 ? !record.isSameAirport
                 : Boolean(sourceFlight && alt.destinationCode !== sourceFlight.destinationCode);
-              const alreadyOnThis =
-                effectiveBookingRef &&
-                bookings.find((b) => b.reference === effectiveBookingRef)?.flightNumber ===
-                  alt.flightNumber;
+              const alreadyOnThis = Boolean(
+                activeBooking && activeBooking.flightNumber === alt.flightNumber
+              );
+              const isRefunded = activeBooking?.status === 'Refund Requested';
 
               return (
                 <div
@@ -272,7 +341,9 @@ export function AlternativeFlightsPage({
                         </span>
                       )}
                       {!isPrimary && record && (
-                        <span className="font-mono text-[#64748B]">Priority #{record.priority}</span>
+                        <span className="font-mono text-[#64748B]">
+                          Priority #{record.priority}
+                        </span>
                       )}
                       {isAirportSwitch && (
                         <span className="font-medium text-[#B45309]">
@@ -324,19 +395,19 @@ export function AlternativeFlightsPage({
                       type="button"
                       onClick={() =>
                         onAskAgent(
-                          `Compare ${alt.flightNumber} with other alternatives for my cancelled flight ${sourceFlight?.flightNumber ?? 'SB204'}${effectiveBookingRef ? ` (booking ${effectiveBookingRef})` : ''}.`,
-                          effectiveBookingRef || undefined
+                          `Compare ${alt.flightNumber} with other alternatives for ${sourceFlight?.flightNumber ?? 'SB204'}.`
                         )
                       }
                       className="px-4 py-2.5 text-sm font-medium text-[#0B1F3A] bg-white border border-[#CBD5E1] hover:border-[#0F52BA] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       Ask Agent
                     </button>
-                    {effectiveBookingRef ? (
+                    {activeBooking ? (
                       <button
                         type="button"
                         disabled={
                           alreadyOnThis ||
+                          isRefunded ||
                           alt.seatsAvailable <= 0 ||
                           submittingFlight === alt.flightNumber
                         }
@@ -345,10 +416,12 @@ export function AlternativeFlightsPage({
                       >
                         {alreadyOnThis
                           ? 'Currently Booked'
+                          : isRefunded
+                          ? 'Booking Refunded'
                           : submittingFlight === alt.flightNumber
                           ? 'Rebooking…'
                           : `Rebook on ${alt.flightNumber}`}
-                        {!alreadyOnThis && <ArrowRight className="w-4 h-4" />}
+                        {!alreadyOnThis && !isRefunded && <ArrowRight className="w-4 h-4" />}
                       </button>
                     ) : (
                       <button
