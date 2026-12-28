@@ -793,16 +793,127 @@ function sendRouteError(res: express.Response, error: unknown) {
   res.status(status >= 400 && status < 600 ? status : 500).json({ error: rawMsg });
 }
 
-const sessionInteractions = new Map<string, string>();
+const SESSION_ID_PATTERN = /^[a-zA-Z0-9._:-]+$/;
 
-function createRateLimiter(options: { windowMs: number; maxPerIp: number; maxGlobal?: number }) {
+function normalizeSessionId(raw: unknown): string {
+  if (typeof raw !== 'string') return 'default';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128 || !SESSION_ID_PATTERN.test(trimmed)) {
+    return 'default';
+  }
+  return trimmed;
+}
+
+function createBoundedSessionStore(options: {
+  ttlMs: number;
+  maxEntries: number;
+  sweepIntervalMs?: number;
+}) {
+  const entries = new Map<string, { interactionId: string; expiresAt: number }>();
+
+  const prune = (now = Date.now()) => {
+    for (const [key, value] of entries.entries()) {
+      if (value.expiresAt <= now) {
+        entries.delete(key);
+      }
+    }
+    while (entries.size > options.maxEntries) {
+      const oldestKey = entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      entries.delete(oldestKey);
+    }
+  };
+
+  const sweepTimer = setInterval(() => prune(), options.sweepIntervalMs ?? 10 * 60 * 1000);
+  sweepTimer.unref?.();
+
+  return {
+    get(id: string): string | undefined {
+      const entry = entries.get(id);
+      if (!entry) return undefined;
+      const now = Date.now();
+      if (entry.expiresAt <= now) {
+        entries.delete(id);
+        return undefined;
+      }
+      // Refresh LRU position and sliding expiration window on active session access.
+      entries.delete(id);
+      entries.set(id, {
+        interactionId: entry.interactionId,
+        expiresAt: now + options.ttlMs,
+      });
+      return entry.interactionId;
+    },
+    set(id: string, interactionId: string): void {
+      if (!interactionId) return;
+      const now = Date.now();
+      if (entries.has(id)) {
+        entries.delete(id);
+      }
+      if (entries.size >= options.maxEntries) {
+        prune(now);
+        while (entries.size >= options.maxEntries) {
+          const oldestKey = entries.keys().next().value;
+          if (oldestKey === undefined) break;
+          entries.delete(oldestKey);
+        }
+      }
+      entries.set(id, {
+        interactionId,
+        expiresAt: now + options.ttlMs,
+      });
+    },
+    delete(id: string): void {
+      entries.delete(id);
+    },
+    clear(): void {
+      entries.clear();
+    },
+    size(): number {
+      prune();
+      return entries.size;
+    },
+  };
+}
+
+const sessionInteractions = createBoundedSessionStore({
+  ttlMs: 2 * 60 * 60 * 1000, // 2-hour sliding expiration
+  maxEntries: 1000,
+  sweepIntervalMs: 10 * 60 * 1000,
+});
+
+function createRateLimiter(options: {
+  windowMs: number;
+  maxPerIp: number;
+  maxGlobal?: number;
+  maxBuckets?: number;
+}) {
+  const maxBuckets = options.maxBuckets ?? 1000;
   const ipBuckets = new Map<string, number[]>();
   let globalHits: number[] = [];
+
+  const prune = (now = Date.now()) => {
+    const cutoff = now - options.windowMs;
+    for (const [key, list] of ipBuckets.entries()) {
+      const kept = list.filter((ts) => ts > cutoff);
+      if (kept.length === 0) {
+        ipBuckets.delete(key);
+      } else {
+        ipBuckets.set(key, kept);
+      }
+    }
+    if (options.maxGlobal) {
+      globalHits = globalHits.filter((ts) => ts > cutoff);
+    }
+  };
+
+  const sweepTimer = setInterval(() => prune(), Math.max(options.windowMs, 30_000));
+  sweepTimer.unref?.();
 
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
     const now = Date.now();
     const cutoff = now - options.windowMs;
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const ip = (req.ip || req.socket.remoteAddress || 'unknown').slice(0, 128);
 
     const recentIp = (ipBuckets.get(ip) ?? []).filter((ts) => ts > cutoff);
     if (recentIp.length >= options.maxPerIp) {
@@ -822,14 +933,17 @@ function createRateLimiter(options: { windowMs: number; maxPerIp: number; maxGlo
     }
 
     recentIp.push(now);
-    ipBuckets.set(ip, recentIp);
-    if (ipBuckets.size > 1000) {
-      for (const [key, list] of ipBuckets.entries()) {
-        const kept = list.filter((ts) => ts > cutoff);
-        if (kept.length === 0) ipBuckets.delete(key);
-        else ipBuckets.set(key, kept);
+    if (ipBuckets.has(ip)) {
+      ipBuckets.delete(ip);
+    } else if (ipBuckets.size >= maxBuckets) {
+      prune(now);
+      while (ipBuckets.size >= maxBuckets) {
+        const oldestKey = ipBuckets.keys().next().value;
+        if (oldestKey === undefined) break;
+        ipBuckets.delete(oldestKey);
       }
     }
+    ipBuckets.set(ip, recentIp);
     next();
   };
 }
@@ -1366,7 +1480,7 @@ app.post('/api/demo/reset', async (req, res) => {
 app.post('/api/support/chat', chatRateLimit, async (req, res) => {
   try {
     const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
-    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : 'default';
+    const sessionId = normalizeSessionId(req.body?.sessionId);
 
     if (!message) {
       res.status(400).json({ error: 'Message cannot be empty.' });
@@ -1594,7 +1708,7 @@ app.post('/api/agents/test', requireAdminTestToken, testRunRateLimit, async (req
 });
 
 app.post('/api/support/reset', (req, res) => {
-  const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : 'default';
+  const sessionId = normalizeSessionId(req.body?.sessionId);
   sessionInteractions.delete(sessionId);
   res.json({ ok: true });
 });
