@@ -841,7 +841,9 @@ function requireAdminTestToken(
 ) {
   const configuredToken = process.env.ADMIN_TEST_TOKEN?.trim();
   if (!configuredToken) {
-    next();
+    res.status(403).json({
+      error: 'Developer verification endpoints are disabled. Set ADMIN_TEST_TOKEN in server secrets for backend-only access.',
+    });
     return;
   }
   const headerToken =
@@ -1019,7 +1021,7 @@ app.get('/api/policies', async (_req, res) => {
   }
 });
 
-app.get('/api/agents/test-runs', async (_req, res) => {
+app.get('/api/agents/test-runs', requireAdminTestToken, async (_req, res) => {
   try {
     const testRuns = await getRecentTestRunsFromAdmin();
     res.json({ testRuns });

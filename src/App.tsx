@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AgentNetworkSpec,
-  AgentTestCheckResult,
-  AgentTestRun,
   AlternativeFlightRecord,
   ChatMessage,
   CompanyInfo,
@@ -33,7 +31,7 @@ function createInitialGreeting(): ChatMessage {
     role: 'assistant',
     timestamp: formatClock(),
     content:
-      'Welcome to **SkyBridge Airlines**. I coordinate our Flight Info, Booking, and Policy specialists directly against authoritative Cloud Firestore records via our server.\n\nTry asking about **SB101**, **SB202**, Economy baggage limits, or verify your booking by sharing **both** your PNR and last name (for example, **ABC123** and **Smith**). Use the **Verify Agents** tab above to run live checks.',
+      'Welcome to **SkyBridge Airlines**. I coordinate our Flight Info, Booking, and Policy specialists directly against authoritative Cloud Firestore records via our server.\n\nTry asking about **SB101**, **SB202**, Economy baggage limits, or verify your booking by sharing **both** your PNR and last name (for example, **ABC123** and **Smith**).',
   };
 }
 
@@ -57,7 +55,6 @@ export default function App() {
   const [flights, setFlights] = useState<Flight[]>([]);
   const [alternativeFlights, setAlternativeFlights] = useState<AlternativeFlightRecord[]>([]);
   const [policies, setPolicies] = useState<TravelPolicy[]>([]);
-  const [testRuns, setTestRuns] = useState<AgentTestRun[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [confirmingActionId, setConfirmingActionId] = useState<string | null>(null);
@@ -80,14 +77,13 @@ export default function App() {
     try {
       setLoadError('');
       setLoading(true);
-      const [companyRes, networkRes, flightsRes, altsRes, policiesRes, testRunsRes] =
+      const [companyRes, networkRes, flightsRes, altsRes, policiesRes] =
         await Promise.all([
           fetch('/api/company'),
           fetch('/api/agents/network'),
           fetch('/api/flights'),
           fetch('/api/alternative-flights'),
           fetch('/api/policies'),
-          fetch('/api/agents/test-runs'),
         ]);
 
       const checkError = async (res: Response) => {
@@ -129,11 +125,6 @@ export default function App() {
         Array.isArray(altsData.alternativeFlights) ? altsData.alternativeFlights : []
       );
       setPolicies(Array.isArray(policiesData.policies) ? policiesData.policies : []);
-
-      if (testRunsRes.ok) {
-        const testRunsData = await testRunsRes.json();
-        setTestRuns(Array.isArray(testRunsData.testRuns) ? testRunsData.testRuns : []);
-      }
     } catch (err) {
       setLoadError(
         err instanceof Error ? err.message : 'Unable to reach SkyBridge Airlines server.'
@@ -512,55 +503,6 @@ export default function App() {
     );
   };
 
-  const handleRunAgentTest = async (testId: string): Promise<AgentTestCheckResult> => {
-    try {
-      const res = await fetch('/api/agents/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ testId }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.result) {
-        return {
-          id: testId,
-          name: testId,
-          targetAgent: 'system',
-          status: 'failed',
-          durationMs: 0,
-          agentsUsed: [],
-          detail: data.error ?? 'Agent test endpoint failed.',
-          responsePreview: '',
-          error: data.error,
-        };
-      }
-      return data.result as AgentTestCheckResult;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Network error during test check.';
-      return {
-        id: testId,
-        name: testId,
-        targetAgent: 'system',
-        status: 'failed',
-        durationMs: 0,
-        agentsUsed: [],
-        detail: msg,
-        responsePreview: '',
-        error: msg,
-      };
-    }
-  };
-
-  const handleSaveTestRun = async (run: AgentTestRun) => {
-    const res = await fetch('/api/agents/test-runs', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ run }),
-    });
-    if (res.ok) {
-      setTestRuns((prev) => [run, ...prev].slice(0, 6));
-    }
-  };
-
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-[#0B1F3A]">
       <SiteHeader activeRoute={route} onNavigate={navigate} />
@@ -645,9 +587,6 @@ export default function App() {
             sending={sendingMessage}
             onOpenBooking={handleLookupBooking}
             onOpenAlternatives={handleInspectAlternatives}
-            testRuns={testRuns}
-            onRunAgentTest={handleRunAgentTest}
-            onSaveTestRun={handleSaveTestRun}
             onConfirmAction={handleConfirmPendingAction}
             onCancelAction={handleCancelPendingAction}
             confirmingActionId={confirmingActionId}

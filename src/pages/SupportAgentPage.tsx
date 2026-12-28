@@ -3,17 +3,13 @@ import {
   ArrowRight,
   CheckCircle2,
   Lock,
-  Play,
   RotateCcw,
   Send,
   ShieldCheck,
-  XCircle,
 } from 'lucide-react';
 import type {
   AgentAction,
   AgentNetworkSpec,
-  AgentTestCheckResult,
-  AgentTestRun,
   ChatMessage,
   VerifiedBookingSession,
 } from '../types.ts';
@@ -31,9 +27,6 @@ interface SupportAgentPageProps {
   sending: boolean;
   onOpenBooking: (ref?: string) => void;
   onOpenAlternatives: (flightNumber: string) => void;
-  testRuns: AgentTestRun[];
-  onRunAgentTest: (testId: string) => Promise<AgentTestCheckResult>;
-  onSaveTestRun: (run: AgentTestRun) => Promise<void>;
   onConfirmAction: (confirmationId: string) => Promise<void>;
   onCancelAction: (confirmationId: string) => Promise<void>;
   confirmingActionId: string | null;
@@ -52,69 +45,6 @@ const AGENT_LABELS: Record<AgentAction['agent'], string> = {
   booking_agent: 'Booking Agent',
   airline_policy_agent: 'Airline Policy Agent',
 };
-
-const TEST_DEFINITIONS: Array<{
-  id: string;
-  name: string;
-  targetAgent: string;
-  description: string;
-}> = [
-  {
-    id: 'admin_firestore_sync',
-    name: 'Admin SDK Authoritative Firestore',
-    targetAgent: 'firebase_admin',
-    description: 'Verifies server-side Firebase Admin SDK connection to Cloud Firestore.',
-  },
-  {
-    id: 'orchestrator_parallel',
-    name: 'Orchestrator Parallel Routing',
-    targetAgent: 'airline_assistant',
-    description: 'Checks SB202 status + refund rule and verifies both specialists run in parallel.',
-  },
-  {
-    id: 'flight_info',
-    name: 'Flight Status & Alternatives',
-    targetAgent: 'flight_info_agent',
-    description: 'Confirms SB101 status lookup and retrieval of SB208 replacement for SB204.',
-  },
-  {
-    id: 'booking_verify_pass',
-    name: 'Booking PNR + Surname Match',
-    targetAgent: 'booking_agent',
-    description: 'Verifies ABC123 + Smith succeeds while keeping email/phone contact PII masked.',
-  },
-  {
-    id: 'booking_verify_reject',
-    name: 'Booking Mismatch Guard',
-    targetAgent: 'booking_agent',
-    description: 'Verifies ABC123 + mismatched surname is rejected without leaking seat 16A.',
-  },
-  {
-    id: 'snapshot_tamper_guard',
-    name: 'Snapshot Tamper Guard',
-    targetAgent: 'server_security',
-    description: 'Confirms authoritative SB204 status is read from Firestore, ignoring browser payloads.',
-  },
-  {
-    id: 'policy_grounding',
-    name: 'Policy Grounding Check',
-    targetAgent: 'airline_policy_agent',
-    description: 'Confirms 10 kg carry-on, 23 kg checked bag, 24h refund, and 4h delay voucher rules.',
-  },
-];
-
-function createInitialChecks(): AgentTestCheckResult[] {
-  return TEST_DEFINITIONS.map((def) => ({
-    id: def.id,
-    name: def.name,
-    targetAgent: def.targetAgent,
-    status: 'idle',
-    durationMs: 0,
-    agentsUsed: [],
-    detail: def.description,
-    responsePreview: '',
-  }));
-}
 
 function renderInlineFormatting(text: string): ReactNode[] {
   const parts = text.split(/(\*\*[^*]+\*\*)/g);
@@ -250,19 +180,12 @@ export function SupportAgentPage({
   sending,
   onOpenBooking,
   onOpenAlternatives,
-  testRuns,
-  onRunAgentTest,
-  onSaveTestRun,
   onConfirmAction,
   onCancelAction,
   confirmingActionId,
 }: SupportAgentPageProps) {
-  const [activeTab, setActiveTab] = useState<'chat' | 'verify'>('chat');
   const [input, setInput] = useState('');
   const [showNetworkDetails, setShowNetworkDetails] = useState(false);
-  const [checks, setChecks] = useState<AgentTestCheckResult[]>(() => createInitialChecks());
-  const [runningAll, setRunningAll] = useState(false);
-  const [expandedCheckId, setExpandedCheckId] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
 
   const activeBooking = verifiedSession?.booking;
@@ -278,10 +201,8 @@ export function SupportAgentPage({
     : DEFAULT_PROMPTS;
 
   useEffect(() => {
-    if (activeTab === 'chat') {
-      endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-    }
-  }, [messages, sending, activeTab]);
+    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages, sending]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -290,62 +211,6 @@ export function SupportAgentPage({
     setInput('');
     await onSendMessage(trimmed);
   };
-
-  const executeSingleCheck = async (testId: string): Promise<AgentTestCheckResult> => {
-    setChecks((prev) =>
-      prev.map((c) => (c.id === testId ? { ...c, status: 'running', error: undefined } : c))
-    );
-    const outcome = await onRunAgentTest(testId);
-    setChecks((prev) => prev.map((c) => (c.id === testId ? outcome : c)));
-    return outcome;
-  };
-
-  const handleRunAllTests = async () => {
-    if (runningAll) return;
-    setRunningAll(true);
-    const runStart = performance.now();
-
-    const instantIds = new Set(['admin_firestore_sync', 'snapshot_tamper_guard']);
-    const instantDefs = TEST_DEFINITIONS.filter((def) => instantIds.has(def.id));
-    const agentDefs = TEST_DEFINITIONS.filter((def) => !instantIds.has(def.id));
-
-    const collected: AgentTestCheckResult[] = await Promise.all(
-      instantDefs.map((def) => executeSingleCheck(def.id))
-    );
-    for (const def of agentDefs) {
-      collected.push(await executeSingleCheck(def.id));
-    }
-
-    const passedChecks = collected.filter((c) => c.status === 'passed').length;
-    const failedChecks = collected.filter((c) => c.status === 'failed').length;
-    const durationMs = Math.round(performance.now() - runStart);
-
-    const runRecord: AgentTestRun = {
-      runId: `run-${Date.now()}`,
-      createdAt: new Date().toISOString(),
-      totalChecks: collected.length,
-      passedChecks,
-      failedChecks,
-      durationMs,
-      summary: `${passedChecks}/${collected.length} checks passed in ${(durationMs / 1000).toFixed(1)}s`,
-      checks: collected.map((c) => ({
-        ...c,
-        detail: c.detail.slice(0, 200),
-        responsePreview: c.responsePreview.slice(0, 160),
-      })),
-    };
-
-    try {
-      await onSaveTestRun(runRecord);
-    } catch {
-      // Keep completed results visible even if saving run summary fails
-    } finally {
-      setRunningAll(false);
-    }
-  };
-
-  const passedCount = checks.filter((c) => c.status === 'passed').length;
-  const failedCount = checks.filter((c) => c.status === 'failed').length;
 
   return (
     <div className="max-w-[1200px] mx-auto px-5 md:px-8 py-8 md:py-10 space-y-6">
@@ -365,196 +230,19 @@ export function SupportAgentPage({
         </div>
 
         <div className="flex items-center gap-3 self-start md:self-auto">
-          <div className="flex items-center gap-1 p-1 bg-[#F1F5F9] rounded-lg">
-            <button
-              type="button"
-              onClick={() => setActiveTab('chat')}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'chat'
-                  ? 'bg-white text-[#0B1F3A] shadow-sm'
-                  : 'text-[#475569] hover:text-[#0B1F3A]'
-              }`}
-            >
-              Conversation
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('verify')}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'verify'
-                  ? 'bg-white text-[#0B1F3A] shadow-sm'
-                  : 'text-[#475569] hover:text-[#0B1F3A]'
-              }`}
-            >
-              Verify Agents
-            </button>
-          </div>
-
-          {activeTab === 'chat' && (
-            <button
-              type="button"
-              onClick={onResetChat}
-              disabled={sending}
-              className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-[#CBD5E1] hover:border-[#0B1F3A] text-xs font-medium text-[#0B1F3A] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              New Chat
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onResetChat}
+            disabled={sending}
+            className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-[#CBD5E1] hover:border-[#0B1F3A] text-xs font-medium text-[#0B1F3A] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            New Chat
+          </button>
         </div>
       </div>
 
-      {activeTab === 'verify' ? (
-        <div className="space-y-6">
-          <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <h2 className="font-display text-xl font-bold text-[#0B1F3A]">
-                Live Agent & Security Test Runner
-              </h2>
-              <p className="text-sm text-[#475569]">
-                Runs end-to-end checks against Admin SDK Firestore access, PNR + surname verification,
-                snapshot tamper protection, and all four agents.
-              </p>
-              {(passedCount > 0 || failedCount > 0) && (
-                <p className="text-xs font-mono tabular-nums text-[#334155] pt-1">
-                  {passedCount} passed · {failedCount} failed · {checks.length} total
-                </p>
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={handleRunAllTests}
-              disabled={runningAll}
-              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-[#0F52BA] hover:bg-[#0B4399] text-white text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-            >
-              <Play className="w-4 h-4" />
-              {runningAll ? 'Running live checks…' : 'Run All Tests'}
-            </button>
-          </div>
-
-          <div className="bg-white border border-[#E2E8F0] rounded-2xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-xs font-medium text-[#64748B]">
-                    <th className="py-3.5 px-5 whitespace-nowrap">Check</th>
-                    <th className="py-3.5 px-5 whitespace-nowrap">Target</th>
-                    <th className="py-3.5 px-5 whitespace-nowrap">Status</th>
-                    <th className="py-3.5 px-5 whitespace-nowrap">Time</th>
-                    <th className="py-3.5 px-5 text-right whitespace-nowrap">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#E2E8F0] text-sm">
-                  {checks.map((check) => {
-                    const isOpen = expandedCheckId === check.id;
-                    const statusColor =
-                      check.status === 'passed'
-                        ? 'text-[#047857]'
-                        : check.status === 'failed'
-                        ? 'text-[#B91C1C]'
-                        : check.status === 'running'
-                        ? 'text-[#0F52BA]'
-                        : 'text-[#64748B]';
-                    const statusLabel =
-                      check.status === 'passed'
-                        ? 'Passed'
-                        : check.status === 'failed'
-                        ? 'Failed'
-                        : check.status === 'running'
-                        ? 'Running'
-                        : 'Idle';
-                    return (
-                      <tr
-                        key={check.id}
-                        className="hover:bg-[#F8FAFC] transition-colors align-top"
-                      >
-                        <td className="py-4 px-5">
-                          <button
-                            type="button"
-                            onClick={() => setExpandedCheckId(isOpen ? null : check.id)}
-                            className="text-left cursor-pointer"
-                          >
-                            <p className="font-medium text-[#0B1F3A]">{check.name}</p>
-                            <p className="text-xs text-[#64748B] mt-0.5">{check.detail}</p>
-                          </button>
-                          {check.error && (
-                            <p className="text-xs text-[#B91C1C] mt-1">{check.error}</p>
-                          )}
-                          {isOpen && check.responsePreview && (
-                            <p className="mt-2 text-xs text-[#334155] bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg p-3 leading-relaxed">
-                              {check.responsePreview}
-                            </p>
-                          )}
-                        </td>
-                        <td className="py-4 px-5 font-mono text-xs text-[#334155] whitespace-nowrap">
-                          {check.targetAgent}
-                        </td>
-                        <td className={`py-4 px-5 font-medium whitespace-nowrap ${statusColor}`}>
-                          <span className="inline-flex items-center gap-1.5">
-                            {check.status === 'passed' && <CheckCircle2 className="w-4 h-4" />}
-                            {check.status === 'failed' && <XCircle className="w-4 h-4" />}
-                            {statusLabel}
-                          </span>
-                        </td>
-                        <td className="py-4 px-5 font-mono tabular-nums text-xs text-[#475569] whitespace-nowrap">
-                          {check.durationMs > 0 ? `${check.durationMs} ms` : '—'}
-                        </td>
-                        <td className="py-4 px-5 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            disabled={runningAll || check.status === 'running'}
-                            onClick={() => void executeSingleCheck(check.id)}
-                            className="text-xs font-medium text-[#0F52BA] hover:underline underline-offset-2 cursor-pointer disabled:opacity-50"
-                          >
-                            {check.status === 'running' ? 'Testing…' : 'Run check'}
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 space-y-4">
-            <h3 className="font-display text-lg font-bold text-[#0B1F3A]">
-              Recent Saved Verification Runs
-            </h3>
-            {testRuns.length === 0 ? (
-              <p className="text-sm text-[#64748B]">
-                No verification runs recorded yet. Click Run All Tests to save the first diagnostic
-                summary.
-              </p>
-            ) : (
-              <ul className="divide-y divide-[#F1F5F9]">
-                {testRuns.map((run) => (
-                  <li
-                    key={run.runId}
-                    className="py-3 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm"
-                  >
-                    <div>
-                      <p className="font-medium text-[#0B1F3A]">{run.summary}</p>
-                      <p className="font-mono tabular-nums text-xs text-[#64748B]">
-                        {new Date(run.createdAt).toLocaleString()} · {run.runId}
-                      </p>
-                    </div>
-                    <span
-                      className={`text-xs font-medium whitespace-nowrap ${
-                        run.failedChecks === 0 ? 'text-[#047857]' : 'text-[#B91C1C]'
-                      }`}
-                    >
-                      {run.failedChecks === 0 ? 'All Passed' : `${run.failedChecks} Failed`}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <section className="lg:col-span-8 bg-white border border-[#E2E8F0] rounded-2xl flex flex-col min-h-[540px] max-h-[72vh]">
             <div className="flex-1 overflow-y-auto p-5 md:p-6 space-y-5">
               {messages.map((msg) => {
@@ -841,7 +529,6 @@ export function SupportAgentPage({
             </div>
           </aside>
         </div>
-      )}
     </div>
   );
 }
