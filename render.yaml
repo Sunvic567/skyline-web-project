@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: skybridge-airlines
+    runtime: docker
+    # Closest Render region to Firestore/Cloud Run europe-west3.
+    # Change to oregon, ohio, virginia, or singapore if preferred.
+    region: frankfurt
+    # Keep starter (always-on) or change to free (spins down after idle).
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/company
+    numInstances: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      # Automatically generated 256-bit secret by Render on first deploy.
+      - key: SESSION_SECRET
+        generateValue: true
+      # Prompted securely in the Render dashboard during Blueprint setup.
+      - key: GEMINI_API_KEY
+        sync: false
+      # Base64-encoded Firebase Admin service account JSON (use scripts/setup-render.sh to generate).
+      # Alternatively, omit this and attach a Render Secret File named firebase-service-account.json
+      # with GOOGLE_APPLICATION_CREDENTIALS=/etc/secrets/firebase-service-account.json.
+      - key: FIREBASE_SERVICE_ACCOUNT_BASE64
+        sync: false
+      # Optional operator secrets — leave omitted to keep these endpoints disabled (403).
+      # - key: DEMO_RESET_TOKEN
+      #   sync: false
+      # - key: ADMIN_TEST_TOKEN
+      #   sync: false
