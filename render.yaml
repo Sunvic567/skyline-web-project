@@ -5,12 +5,12 @@ services:
     # Closest Render region to Firestore/Cloud Run europe-west3.
     # Change to oregon, ohio, virginia, or singapore if preferred.
     region: frankfurt
-    # Keep starter (always-on) or change to free (spins down after idle).
-    plan: starter
+    # Free tier (no credit card required). Spins down after ~15 min of inactivity.
+    # Change to starter later if you want always-on with no cold starts.
+    plan: free
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /api/company
-    numInstances: 1
     envVars:
       - key: NODE_ENV
         value: production

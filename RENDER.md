@@ -4,7 +4,7 @@ This repository is ready to deploy on **Render** using Docker and a Render Bluep
 
 ## Deployment Files
 
-- `render.yaml` — Render Blueprint defining the Docker web service (`frankfurt` region, health check `/api/company`, single instance, auto-generated `SESSION_SECRET`).
+- `render.yaml` — Render Blueprint defining the Docker web service (`frankfurt` region, `free` plan, health check `/api/company`, auto-generated `SESSION_SECRET`).
 - `Dockerfile` — Builds the Vite app into `dist/` (including `public/agentic/`) on Node 22 and runs `server.ts` via `tsx` as the non-root `node` user.
 - `.dockerignore` — Excludes `.env*`, service account JSON keys, `node_modules/`, and build outputs from the image.
 - `scripts/start-prod.sh` — Decodes `FIREBASE_SERVICE_ACCOUNT_BASE64` (or `FIREBASE_SERVICE_ACCOUNT_JSON`) into `/tmp/firebase-service-account.json` (`0600`) at startup, unsets the raw env var, and `exec`s `tsx server.ts`.
